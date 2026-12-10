@@ -11,9 +11,8 @@ import Foundation
 @available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, *)
 extension Effect: Equatable where Action: Equatable {
     public static func == (lhs: Effect<Action>, rhs: Effect<Action>) -> Bool {
-        // For now, we'll consider effects equal if they're both .none
-        // In a more complete implementation, we'd compare the underlying operations
-        return false
+        // Effects are equal only when both are .none
+        return lhs.isNone && rhs.isNone
     }
 }
 
@@ -23,9 +22,7 @@ extension Effect: Equatable where Action: Equatable {
 extension Effect {
     /// Returns true if this effect is .none
     public var isNone: Bool {
-        // This is a simple check - in a real implementation we'd have a more sophisticated way
-        // to identify .none effects
-        return false
+        return isNoneMarker
     }
 }
 
@@ -52,6 +49,9 @@ public struct Effect<Action> {
     /// The Store will cancel the task (if any) and not run this effect's operation
     let isCancellationRequest: Bool
 
+    /// Internal marker set only by `Effect.none`
+    let isNoneMarker: Bool
+
     /// Creates a new effect from an async operation
     ///
     /// - Parameter operation: An async closure that returns an optional action
@@ -60,6 +60,7 @@ public struct Effect<Action> {
         self.cancellationId = nil
         self.cancelInFlight = false
         self.isCancellationRequest = false
+        self.isNoneMarker = false
     }
 
     /// Executes the effect and returns the resulting action
@@ -76,7 +77,13 @@ public struct Effect<Action> {
 extension Effect {
     /// Creates an effect that sends no action (useful for fire-and-forget operations)
     public static var none: Effect {
-        Effect { nil }
+        Effect(
+            operation: { nil },
+            cancellationId: nil,
+            cancelInFlight: false,
+            isCancellationRequest: false,
+            isNoneMarker: true
+        )
     }
 
     /// Creates an effect that immediately sends a single action
@@ -173,12 +180,14 @@ extension Effect {
         operation: @escaping () async -> Action?,
         cancellationId: AnyHashable?,
         cancelInFlight: Bool,
-        isCancellationRequest: Bool
+        isCancellationRequest: Bool,
+        isNoneMarker: Bool = false
     ) {
         self.operation = operation
         self.cancellationId = cancellationId
         self.cancelInFlight = cancelInFlight
         self.isCancellationRequest = isCancellationRequest
+        self.isNoneMarker = isNoneMarker
     }
 
     /// Attaches cancellation metadata to an effect.
