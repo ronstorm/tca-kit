@@ -72,6 +72,11 @@ public final class Store<State, Action>: ObservableObject {
             inflightTasksByID[id] = nil
         }
 
+        // A .none effect leaves any running effect alone and starts no task
+        if effect.isNone {
+            return
+        }
+
         // Cancel previous single task behavior when no cancellation id is provided
         if effect.cancellationId == nil {
             effectTask?.cancel()
