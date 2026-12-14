@@ -34,6 +34,7 @@ private func makeStore(gate: Gate) -> Store<CancelState, CancelAction> {
             case .start(let id):
                 return Effect<CancelAction>.task(
                     operation: {
+                        defer { Task { await gate.markExited(id) } }
                         // Honours cancellation: Task.sleep throws when cancelled.
                         while await !gate.isOpen {
                             try await Task.sleep(nanoseconds: 5_000_000)
@@ -56,13 +57,13 @@ private func makeStore(gate: Gate) -> Store<CancelState, CancelAction> {
 
 /// Polls `condition` until it is true or the deadline passes.
 @MainActor
-private func waitUntil(timeout: Double = 5, _ condition: @MainActor () -> Bool) async -> Bool {
+private func waitUntil(timeout: Double = 5, _ condition: @MainActor () async -> Bool) async -> Bool {
     let deadline = ContinuousClock.now.advanced(by: .seconds(timeout))
     while ContinuousClock.now < deadline {
-        if condition() { return true }
+        if await condition() { return true }
         try? await Task.sleep(nanoseconds: 5_000_000)
     }
-    return condition()
+    return await condition()
 }
 
 // MARK: - Tests
@@ -79,8 +80,10 @@ private func waitUntil(timeout: Double = 5, _ condition: @MainActor () -> Bool) 
 
         // Release the gate: a non-cancelled effect would now finish and deliver.
         await gate.open()
-        // Give the (cancelled) task ample time to have delivered if it were going to.
-        try await Task.sleep(nanoseconds: 50_000_000)
+        // Wait for the effect's operation to have exited.
+        let exited = await waitUntil { await gate.exited.contains(1) }
+        #expect(exited, "cancelled effect's operation should exit")
+        // Brief grace period for a late delivery to reach the main actor.
         try await Task.sleep(nanoseconds: 50_000_000)
 
         #expect(store.state.delivered.isEmpty)
