@@ -6,17 +6,34 @@ import Combine
 @Suite struct EraseToEffectRegressionTests {
     struct TestError: Error {}
 
+    /// Resumes a continuation at most once, whichever caller gets there first.
+    private final class Once: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<Int??, Never>?
+        init(_ c: CheckedContinuation<Int??, Never>) { continuation = c }
+        func resume(_ value: Int??) {
+            lock.lock()
+            let c = continuation
+            continuation = nil
+            lock.unlock()
+            c?.resume(returning: value)
+        }
+    }
+
     /// Runs the effect; returns `.some(result)`, or `.none` if it did not finish in time.
+    /// Uses unstructured Tasks so a hung effect cannot block the return.
     private func runWithTimeout(_ effect: Effect<Int>) async -> Int?? {
-        await withTaskGroup(of: Int??.self) { group in
-            group.addTask { .some(await effect.run()) }
-            group.addTask {
+        await withCheckedContinuation { (c: CheckedContinuation<Int??, Never>) in
+            let once = Once(c)
+            let timeout = Task {
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
-                return .none
+                once.resume(.none)
             }
-            let first = await group.next() ?? .none
-            group.cancelAll()
-            return first
+            Task {
+                let value = await effect.run()
+                timeout.cancel()
+                once.resume(.some(value))
+            }
         }
     }
 
