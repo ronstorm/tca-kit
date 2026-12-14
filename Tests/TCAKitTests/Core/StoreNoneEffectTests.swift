@@ -17,15 +17,22 @@ import Foundation
         var log: [String] = []
     }
 
+    final class CancelFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = false
+        var isSet: Bool { lock.lock(); defer { lock.unlock() }; return value }
+        func set() { lock.lock(); value = true; lock.unlock() }
+    }
+
     @MainActor
-    private func makeStore() -> Store<S, Act> {
+    private func makeStore(flag: CancelFlag = CancelFlag()) -> Store<S, Act> {
         Store<S, Act>(
             initialState: S(),
             reducer: { state, action, _ in
                 switch action {
                 case .start:
                     return Effect<Act> {
-                        do { try await Task.sleep(nanoseconds: 300_000_000) } catch { return nil }
+                        do { try await Task.sleep(nanoseconds: 300_000_000) } catch { flag.set(); return nil }
                         return .delivered("long")
                     }
                 case .noop:
@@ -55,22 +62,25 @@ import Foundation
     }
 
     @Test @MainActor func noneEffectDoesNotCancelRunningEffect() async {
-        let store = makeStore()
+        let flag = CancelFlag()
+        let store = makeStore(flag: flag)
         store.send(.start)
         store.send(.noop)
         let ok = await waitUntil { store.state.log.contains("long") }
         #expect(ok)
+        #expect(!flag.isSet)
         #expect(store.state.log == ["long"])
     }
 
     @Test @MainActor func realEffectWithoutIdStillCancelsRunningEffect() async {
-        let store = makeStore()
+        let flag = CancelFlag()
+        let store = makeStore(flag: flag)
         store.send(.start)
         store.send(.replace)
+        let cancelled = await waitUntil(timeout: 2) { flag.isSet }
+        #expect(cancelled)
         let ok = await waitUntil { store.state.log.contains("replacement") }
         #expect(ok)
-        // Give the cancelled long effect a chance to (wrongly) deliver.
-        try? await Task.sleep(nanoseconds: 50_000_000)
         #expect(store.state.log == ["replacement"])
     }
 }
