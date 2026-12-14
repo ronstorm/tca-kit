@@ -68,7 +68,7 @@ struct CombineBridgeTests {
 
         // Test that the effect can be created and doesn't crash
         // The failing publisher will result in a nil value, which is expected
-        let result = await withCheckedContinuation { continuation in
+        _ = await withCheckedContinuation { continuation in
             Task {
                 let value = await effect.run()
                 continuation.resume(returning: value)
@@ -187,7 +187,7 @@ struct CombineBridgeTests {
 
         // Test that the effect can be created and doesn't crash
         // The failing publisher will result in a nil value, which is expected
-        let result = await withCheckedContinuation { continuation in
+        _ = await withCheckedContinuation { continuation in
             Task {
                 let value = await effect.run()
                 continuation.resume(returning: value)

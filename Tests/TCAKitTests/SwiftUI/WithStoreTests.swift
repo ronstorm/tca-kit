@@ -179,29 +179,29 @@ struct WithStoreTests {
 
         // Test the exact same flow as the BasicCounter example
         #expect(await store.state.count == 0)
-        
+
         // Test increment (like tapping + button)
         await store.send(.increment)
         #expect(await store.state.count == 1)
-        
+
         // Test increment again
         await store.send(.increment)
         #expect(await store.state.count == 2)
-        
+
         // Test decrement (like tapping - button)
         await store.send(.decrement)
         #expect(await store.state.count == 1)
-        
+
         // Test reset (like tapping Reset button)
         await store.send(.reset)
         #expect(await store.state.count == 0)
-        
+
         // Test multiple increments
         await store.send(.increment)
         await store.send(.increment)
         await store.send(.increment)
         #expect(await store.state.count == 3)
-        
+
         // Test reset again
         await store.send(.reset)
         #expect(await store.state.count == 0)
