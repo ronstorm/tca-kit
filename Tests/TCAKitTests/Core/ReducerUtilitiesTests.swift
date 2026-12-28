@@ -82,12 +82,12 @@ func transformValueRunsInnerEffect() async {
 func combineRunsInOrder() async {
     let first: Reducer<RUState, RUAction> = { state, _, _ in
         state.log += "A"
-        state.value = state.value + 1
+        state.value += 1
         return .none
     }
     let second: Reducer<RUState, RUAction> = { state, _, _ in
         state.log += "B"
-        state.value = state.value * 10
+        state.value *= 10
         return .none
     }
     let third: Reducer<RUState, RUAction> = { state, _, _ in
