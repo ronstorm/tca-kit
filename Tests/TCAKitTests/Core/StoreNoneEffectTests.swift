@@ -13,7 +13,7 @@ import Foundation
         case delivered(String)
     }
 
-    struct S: Equatable {
+    struct LogState: Equatable {
         var log: [String] = []
     }
 
@@ -25,9 +25,9 @@ import Foundation
     }
 
     @MainActor
-    private func makeStore(flag: CancelFlag = CancelFlag()) -> Store<S, Act> {
-        Store<S, Act>(
-            initialState: S(),
+    private func makeStore(flag: CancelFlag = CancelFlag()) -> Store<LogState, Act> {
+        Store<LogState, Act>(
+            initialState: LogState(),
             reducer: { state, action, _ in
                 switch action {
                 case .start:
@@ -66,8 +66,8 @@ import Foundation
         let store = makeStore(flag: flag)
         store.send(.start)
         store.send(.noop)
-        let ok = await waitUntil { store.state.log.contains("long") }
-        #expect(ok)
+        let delivered = await waitUntil { store.state.log.contains("long") }
+        #expect(delivered)
         #expect(!flag.isSet)
         #expect(store.state.log == ["long"])
     }
@@ -79,8 +79,8 @@ import Foundation
         store.send(.replace)
         let cancelled = await waitUntil(timeout: 2) { flag.isSet }
         #expect(cancelled)
-        let ok = await waitUntil { store.state.log.contains("replacement") }
-        #expect(ok)
+        let delivered = await waitUntil { store.state.log.contains("replacement") }
+        #expect(delivered)
         #expect(store.state.log == ["replacement"])
     }
 }
