@@ -6,10 +6,6 @@
 
 import Foundation
 
-// Import types from other modules to ensure CI compatibility
-// Note: In a single Swift module, these imports are technically not needed,
-// but they help with clarity and ensure proper compilation across different environments
-
 /// A function that handles actions and returns effects
 ///
 /// Reducers are pure functions that describe how the current state should be updated
@@ -28,8 +24,17 @@ public typealias Reducer<State, Action> = (inout State, Action, Dependencies) ->
 public enum ReducerUtilities {
     /// Combines multiple reducers into a single reducer
     ///
+    /// Every reducer runs in order on the same state, but only the effect returned
+    /// by the last reducer is kept. Effects from earlier reducers are discarded.
+    ///
+    /// ```swift
+    /// let reducer = ReducerUtilities.combine(first, second)
+    /// // Both mutate state; only second's effect is returned.
+    /// ```
+    ///
     /// - Parameter reducers: The reducers to combine
-    /// - Returns: A single reducer that runs all provided reducers in sequence
+    /// - Returns: A single reducer that runs all provided reducers in sequence,
+    ///   returning only the last reducer's effect
     public static func combine<State, Action>(
         _ reducers: Reducer<State, Action>...
     ) -> Reducer<State, Action> {
@@ -47,12 +52,19 @@ public enum ReducerUtilities {
         }
     }
 
-    /// Creates a reducer that only handles specific actions
+    /// Creates a reducer that only handles a specific action
+    ///
+    /// ```swift
+    /// let reducer = ReducerUtilities.forAction(.increment) { state, _, _ in
+    ///     state.count += 1
+    ///     return .none
+    /// }
+    /// ```
     ///
     /// - Parameters:
-    ///   - action: The action type to handle
+    ///   - action: The action to handle; incoming actions are compared with `==`
     ///   - reducer: The reducer to run for this action
-    /// - Returns: A reducer that only runs for the specified action type
+    /// - Returns: A reducer that runs only for the specified action and returns `.none` otherwise
     public static func forAction<State, Action>(
         _ action: Action,
         reducer: @escaping (inout State, Action, Dependencies) -> Effect<Action>
@@ -67,6 +79,21 @@ public enum ReducerUtilities {
     }
 
     /// Creates a reducer that transforms actions before passing them to another reducer
+    ///
+    /// If `transform` returns `nil`, the action is ignored and `.none` is returned.
+    ///
+    /// ```swift
+    /// let reducer = ReducerUtilities.transform(
+    ///     action: { (action: AppAction) -> Int? in
+    ///         if case .add(let n) = action { return n }
+    ///         return nil
+    ///     },
+    ///     reducer: { state, n, _ in
+    ///         state.total += n
+    ///         return .none
+    ///     }
+    /// )
+    /// ```
     ///
     /// - Parameters:
     ///   - transform: A closure that transforms the action

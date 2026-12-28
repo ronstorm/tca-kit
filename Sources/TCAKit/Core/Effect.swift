@@ -11,9 +11,9 @@ import Foundation
 @available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, *)
 extension Effect: Equatable where Action: Equatable {
     public static func == (lhs: Effect<Action>, rhs: Effect<Action>) -> Bool {
-        // For now, we'll consider effects equal if they're both .none
-        // In a more complete implementation, we'd compare the underlying operations
-        return false
+        // Effects are equal only when both are `.none`, because the
+        // underlying operations can't be compared.
+        return lhs.isNone && rhs.isNone
     }
 }
 
@@ -21,11 +21,12 @@ extension Effect: Equatable where Action: Equatable {
 
 @available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, *)
 extension Effect {
-    /// Returns true if this effect is .none
+    /// Whether this effect is `Effect.none`.
+    ///
+    /// `false` for an effect built any other way, even one that sends no action,
+    /// and for `.none` once `cancellable(id:cancelInFlight:)` is applied to it.
     public var isNone: Bool {
-        // This is a simple check - in a real implementation we'd have a more sophisticated way
-        // to identify .none effects
-        return false
+        return isNoneMarker
     }
 }
 
@@ -52,6 +53,9 @@ public struct Effect<Action> {
     /// The Store will cancel the task (if any) and not run this effect's operation
     let isCancellationRequest: Bool
 
+    /// Internal marker set only by `Effect.none`
+    let isNoneMarker: Bool
+
     /// Creates a new effect from an async operation
     ///
     /// - Parameter operation: An async closure that returns an optional action
@@ -60,6 +64,7 @@ public struct Effect<Action> {
         self.cancellationId = nil
         self.cancelInFlight = false
         self.isCancellationRequest = false
+        self.isNoneMarker = false
     }
 
     /// Executes the effect and returns the resulting action
@@ -76,7 +81,13 @@ public struct Effect<Action> {
 extension Effect {
     /// Creates an effect that sends no action (useful for fire-and-forget operations)
     public static var none: Effect {
-        Effect { nil }
+        Effect(
+            operation: { nil },
+            cancellationId: nil,
+            cancelInFlight: false,
+            isCancellationRequest: false,
+            isNoneMarker: true
+        )
     }
 
     /// Creates an effect that immediately sends a single action
@@ -87,24 +98,29 @@ extension Effect {
         Effect { action }
     }
 
-    /// Creates an effect that sends multiple actions in sequence
+    /// Creates an effect that sends only the first action of the array.
     ///
-    /// - Parameter actions: The actions to send
-    /// - Returns: An effect that sends all specified actions
+    /// Despite the name, the remaining actions are ignored and never sent.
+    /// If the array is empty, no action is sent.
+    ///
+    /// - Parameter actions: The actions; only the first one is sent
+    /// - Returns: An effect that sends `actions.first`, or nothing if empty
     public static func sequence(_ actions: [Action]) -> Effect {
         Effect {
-            // For now, we'll just send the first action
-            // In a more complete implementation, this would handle multiple actions
+            // Only the first action is sent; the rest are dropped.
             actions.first
         }
     }
 
-    /// Creates an effect that runs an async operation and maps the result to an action
+    /// Creates an effect that runs a throwing async operation and maps the result to an action
+    ///
+    /// If the operation throws, the error is swallowed and the effect sends no action (nil).
+    /// Errors are not reported or mapped to an action.
     ///
     /// - Parameters:
-    ///   - operation: The async operation to run
+    ///   - operation: The throwing async operation to run
     ///   - transform: A closure that transforms the result into an action
-    /// - Returns: An effect that runs the operation and sends the transformed action
+    /// - Returns: An effect that sends the transformed action, or nothing if the operation throws
     public static func task<T>(
         operation: @escaping () async throws -> T,
         transform: @escaping (T) -> Action
@@ -114,7 +130,7 @@ extension Effect {
                 let result = try await operation()
                 return transform(result)
             } catch {
-                // In a more complete implementation, we'd handle errors
+                // Errors are discarded and turned into nil (no action).
                 return nil
             }
         }
@@ -141,6 +157,17 @@ extension Effect {
     /// Marks this effect as cancellable by the given identifier.
     /// If `cancelInFlight` is true, the store will cancel any in-flight effect with the same id
     /// before starting this one.
+    ///
+    /// Example:
+    /// ```swift
+    /// // Restart a search, cancelling any earlier one with the same id:
+    /// return .task(operation: { await search(query) }, transform: Action.results)
+    ///     .cancellable(id: "search", cancelInFlight: true)
+    ///
+    /// // Later, cancel whatever is running under that id:
+    /// return .cancel(id: "search")
+    /// ```
+    ///
     /// - Parameters:
     ///   - id: A hashable identifier for this effect.
     ///   - cancelInFlight: Whether to cancel an in-flight effect with the same id.
@@ -173,12 +200,14 @@ extension Effect {
         operation: @escaping () async -> Action?,
         cancellationId: AnyHashable?,
         cancelInFlight: Bool,
-        isCancellationRequest: Bool
+        isCancellationRequest: Bool,
+        isNoneMarker: Bool
     ) {
         self.operation = operation
         self.cancellationId = cancellationId
         self.cancelInFlight = cancelInFlight
         self.isCancellationRequest = isCancellationRequest
+        self.isNoneMarker = isNoneMarker
     }
 
     /// Attaches cancellation metadata to an effect.
@@ -187,7 +216,8 @@ extension Effect {
             operation: self.operation,
             cancellationId: id,
             cancelInFlight: cancelInFlight,
-            isCancellationRequest: false
+            isCancellationRequest: false,
+            isNoneMarker: false
         )
     }
 
@@ -197,7 +227,8 @@ extension Effect {
             operation: self.operation,
             cancellationId: id,
             cancelInFlight: true,
-            isCancellationRequest: true
+            isCancellationRequest: true,
+            isNoneMarker: false
         )
     }
 }
