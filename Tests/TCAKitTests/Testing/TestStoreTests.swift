@@ -194,13 +194,13 @@ struct TestStoreTests {
 
         #expect(testStore.state.count == 0)
 
-        await testStore.send(.increment) { state in
+        _ = await testStore.send(.increment) { state in
             state.count = 1
         }
 
         #expect(testStore.state.count == 1)
 
-        await testStore.send(.setCount(42)) { state in
+        _ = await testStore.send(.setCount(42)) { state in
             state.count = 42
         }
 
@@ -230,13 +230,13 @@ struct TestStoreTests {
 
         #expect(testStore.currentTranscript.steps.isEmpty)
 
-        await testStore.send(.increment) { state in
+        _ = await testStore.send(.increment) { state in
             state.count = 1
         }
 
         #expect(testStore.currentTranscript.steps.count == 1)
 
-        await testStore.send(.decrement) { state in
+        _ = await testStore.send(.decrement) { state in
             state.count = 0
         }
 
