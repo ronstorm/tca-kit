@@ -75,9 +75,7 @@ struct CombineBridgeTests {
             }
         }
 
-        // For failing publishers, the result might be nil, which is acceptable
-        // The important thing is that the effect doesn't crash
-        #expect(true) // Just verify the test completes without crashing
+        #expect(result == nil)
     }
 
     @Test func testPublisherToEffectWithDelay() async throws {
@@ -194,9 +192,7 @@ struct CombineBridgeTests {
             }
         }
 
-        // For failing publishers, the result might be nil, which is acceptable
-        // The important thing is that the effect doesn't crash
-        #expect(true) // Just verify the test completes without crashing
+        #expect(result == nil)
     }
 
     @Test func testPublisherSendToStore() async throws {
