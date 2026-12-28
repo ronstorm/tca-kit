@@ -10,21 +10,21 @@ import Combine
     private final class Once: @unchecked Sendable {
         private let lock = NSLock()
         private var continuation: CheckedContinuation<Int??, Never>?
-        init(_ c: CheckedContinuation<Int??, Never>) { continuation = c }
+        init(_ continuation: CheckedContinuation<Int??, Never>) { self.continuation = continuation }
         func resume(_ value: Int??) {
             lock.lock()
-            let c = continuation
+            let waiting = continuation
             continuation = nil
             lock.unlock()
-            c?.resume(returning: value)
+            waiting?.resume(returning: value)
         }
     }
 
     /// Runs the effect; returns `.some(result)`, or `.none` if it did not finish in time.
     /// Uses unstructured Tasks so a hung effect cannot block the return.
     private func runWithTimeout(_ effect: Effect<Int>) async -> Int?? {
-        await withCheckedContinuation { (c: CheckedContinuation<Int??, Never>) in
-            let once = Once(c)
+        await withCheckedContinuation { (continuation: CheckedContinuation<Int??, Never>) in
+            let once = Once(continuation)
             let timeout = Task {
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
                 once.resume(.none)
