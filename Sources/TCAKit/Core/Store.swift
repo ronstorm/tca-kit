@@ -52,8 +52,9 @@ public final class Store<State, Action>: ObservableObject {
     ///
     /// The action is run through the reducer immediately, then the returned effect is started.
     /// Effects are managed as follows:
-    /// - An effect without a cancellation id shares a single slot: sending an action
-    ///   cancels the previous effect that has no cancellation id before the new effect starts.
+    /// - A `.none` effect starts nothing and leaves every running effect alone.
+    /// - Any other effect without a cancellation id shares a single slot: it cancels the
+    ///   previous effect that has no cancellation id before it starts.
     /// - An effect with a cancellation id is tracked under that id, independently of
     ///   the id-less slot and of other ids. If `cancelInFlight` is true, any in-flight
     ///   effect with the same id is cancelled before the new one starts; otherwise the
@@ -61,7 +62,8 @@ public final class Store<State, Action>: ObservableObject {
     /// - A cancellation request effect cancels the in-flight effect with its id and
     ///   starts nothing new.
     ///
-    /// If an effect produces an action, that action is sent back to the store.
+    /// If an effect produces an action, that action is sent back to the store, unless the
+    /// effect was cancelled.
     ///
     /// - Parameter action: The action to send
     @MainActor
@@ -79,6 +81,11 @@ public final class Store<State, Action>: ObservableObject {
         if let id = effect.cancellationId, effect.cancelInFlight {
             inflightTasksByID[id]?.cancel()
             inflightTasksByID[id] = nil
+        }
+
+        // A .none effect leaves any running effect alone and starts no task
+        if effect.isNone {
+            return
         }
 
         // Cancel previous single task behavior when no cancellation id is provided
