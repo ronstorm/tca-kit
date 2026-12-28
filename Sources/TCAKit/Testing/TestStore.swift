@@ -131,6 +131,11 @@ public final class TestStore<State, Action> {
 
     /// Receives an action (typically from an effect) and asserts the resulting state change
     ///
+    /// The action is sent to the store here, in place of the effect that would have sent it.
+    /// Every unfinished effect without a cancellation id is cancelled and its action dropped,
+    /// so that the action isn't applied again. This can't undo an effect that has already sent
+    /// its action, and it doesn't stop effects that have a cancellation id.
+    ///
     /// - Parameters:
     ///   - action: The action to receive
     ///   - assert: A closure that asserts the expected state change
@@ -142,7 +147,8 @@ public final class TestStore<State, Action> {
     ) async -> TestStore<State, Action> {
         let previousState = currentState
 
-        // Send the action to the store
+        // Send the action to the store, instead of the effect it stands for
+        store.discardEffectsWithoutID()
         store.send(action)
 
         // Update our current state
