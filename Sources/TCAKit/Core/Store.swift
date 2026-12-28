@@ -26,8 +26,9 @@ public final class Store<State, Action>: ObservableObject {
     /// The dependencies available to the reducer
     private let dependencies: Dependencies
 
-    /// A task that handles running effects
-    private var effectTask: Task<Void, Never>?
+    /// The unfinished effects that have no cancellation id, oldest first. All but the last
+    /// were cancelled when the next one started, but may still produce an action.
+    private var effectBoxes: [TaskBox] = []
 
     /// In-flight tasks keyed by cancellation id
     private var inflightTasksByID: [AnyHashable: Task<Void, Never>] = [:]
@@ -54,7 +55,8 @@ public final class Store<State, Action>: ObservableObject {
     /// Effects are managed as follows:
     /// - A `.none` effect starts nothing and leaves every running effect alone.
     /// - Any other effect without a cancellation id shares a single slot: it cancels the
-    ///   previous effect that has no cancellation id before it starts.
+    ///   previous effect that has no cancellation id before it starts. That asks the previous
+    ///   operation to stop; if it produces an action anyway, the action is still sent.
     /// - An effect with a cancellation id is tracked under that id, independently of
     ///   the id-less slot and of other ids. If `cancelInFlight` is true, any in-flight
     ///   effect with the same id is cancelled before the new one starts; otherwise the
@@ -63,7 +65,7 @@ public final class Store<State, Action>: ObservableObject {
     ///   starts nothing new.
     ///
     /// If an effect produces an action, that action is sent back to the store, unless the
-    /// effect was cancelled.
+    /// effect has a cancellation id and was cancelled.
     ///
     /// - Parameter action: The action to send
     @MainActor
@@ -90,23 +92,28 @@ public final class Store<State, Action>: ObservableObject {
 
         // Cancel previous single task behavior when no cancellation id is provided
         if effect.cancellationId == nil {
-            effectTask?.cancel()
+            effectBoxes.last?.task?.cancel()
         }
 
         // Run the new effect
-        // The task's own handle, so it can tell whether it was cancelled and
-        // whether the dictionary entry still belongs to it.
+        // The task's own handle, so it can tell whether its action is still wanted
+        // and whether the dictionary entry still belongs to it.
         let box = TaskBox()
         let task = Task { [weak self] in
             guard let self = self else { return }
 
             let nextAction = await effect.run()
-            let cancelled = box.task?.isCancelled ?? false
 
-            if let nextAction = nextAction, !cancelled {
-                await MainActor.run {
-                    self.send(nextAction)
-                }
+            self.effectBoxes.removeAll { $0 === box }
+
+            // Only a cancellation by id drops the action. An effect without an id is also
+            // cancelled by the next one, and actions sent back to back must all arrive.
+            let cancelledByID = effect.cancellationId != nil && Task.isCancelled
+
+            // The task is on the main actor here, so nothing can cancel it between the
+            // check and the send.
+            if let nextAction = nextAction, !cancelledByID, !box.isDiscarded {
+                self.send(nextAction)
             }
 
             // Cleanup when finished, only if the entry is still this task
@@ -120,8 +127,18 @@ public final class Store<State, Action>: ObservableObject {
         if let id = effect.cancellationId {
             inflightTasksByID[id] = task
         } else {
-            effectTask = task
+            effectBoxes.append(box)
         }
+    }
+
+    /// Cancels every unfinished effect that has no cancellation id and drops its action, even
+    /// if its operation ignores the cancellation. For `TestStore`, which sends those actions itself.
+    func discardEffectsWithoutID() {
+        for box in effectBoxes {
+            box.task?.cancel()
+            box.isDiscarded = true
+        }
+        effectBoxes = []
     }
 
     /// Creates a scoped store that only sees a portion of the parent state and actions
@@ -148,6 +165,9 @@ public final class Store<State, Action>: ObservableObject {
 
                 // Update the local state to match the parent state
                 localState = toLocalState(self.state)
+
+                // Stay .none, so that it leaves the local store's running effect alone
+                if effect.isNone { return .none }
 
                 // Transform the effect to work with local actions
                 return Effect<LocalAction> {
@@ -198,6 +218,9 @@ public final class Store<State, Action>: ObservableObject {
                 // Sync local state with parent
                 localState = toLocalState(self.state)
 
+                // Stay .none, so that it leaves the local store's running effect alone
+                if parentEffect.isNone { return .none }
+
                 // Map parent effect's output back to a local action while preserving cancellation metadata
                 return Effect<LocalAction>(
                     operation: {
@@ -208,7 +231,8 @@ public final class Store<State, Action>: ObservableObject {
                     },
                     cancellationId: parentEffect.cancellationId,
                     cancelInFlight: parentEffect.cancelInFlight,
-                    isCancellationRequest: parentEffect.isCancellationRequest
+                    isCancellationRequest: parentEffect.isCancellationRequest,
+                    isNoneMarker: false
                 )
             },
             dependencies: dependencies
@@ -229,15 +253,16 @@ public final class Store<State, Action>: ObservableObject {
     }
 
     deinit {
-        effectTask?.cancel()
+        effectBoxes.forEach { $0.task?.cancel() }
         inflightTasksByID.values.forEach { $0.cancel() }
     }
 }
 
 /// Holds a reference to a task so the task body can refer to itself.
-@MainActor
 private final class TaskBox {
     var task: Task<Void, Never>?
+    /// The task's action must not be sent, whether or not its operation stops.
+    var isDiscarded = false
 }
 
 // MARK: - Store Utilities

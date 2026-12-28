@@ -201,7 +201,7 @@ extension Effect {
         cancellationId: AnyHashable?,
         cancelInFlight: Bool,
         isCancellationRequest: Bool,
-        isNoneMarker: Bool = false
+        isNoneMarker: Bool
     ) {
         self.operation = operation
         self.cancellationId = cancellationId
@@ -216,7 +216,8 @@ extension Effect {
             operation: self.operation,
             cancellationId: id,
             cancelInFlight: cancelInFlight,
-            isCancellationRequest: false
+            isCancellationRequest: false,
+            isNoneMarker: false
         )
     }
 
@@ -226,7 +227,8 @@ extension Effect {
             operation: self.operation,
             cancellationId: id,
             cancelInFlight: true,
-            isCancellationRequest: true
+            isCancellationRequest: true,
+            isNoneMarker: false
         )
     }
 }
