@@ -22,17 +22,17 @@ import Testing
             initialState: State(),
             reducer: { state, action, _ in
                 switch action {
-                case .start(let n):
+                case .start(let number):
                     return Effect<Action> {
                         // Deliberately ignores cancellation.
                         try? await Task.sleep(nanoseconds: 100_000_000)
-                        return .delivered(n)
+                        return .delivered(number)
                     }
                     .cancellable(id: "work", cancelInFlight: true)
                 case .cancel:
                     return Effect<Action>.cancel(id: "work")
-                case .delivered(let n):
-                    state.delivered.append(n)
+                case .delivered(let number):
+                    state.delivered.append(number)
                     return .none
                 }
             },
@@ -65,19 +65,19 @@ extension StoreCancellationRegressionTests {
             initialState: State(),
             reducer: { state, action, _ in
                 switch action {
-                case .start(let n):
-                    let isShort = n == 1
+                case .start(let number):
+                    let isShort = number == 1
                     return Effect<Action> {
                         // Deliberately ignores cancellation.
                         try? await Task.sleep(nanoseconds: isShort ? 50_000_000 : 600_000_000)
                         if isShort { shortDone.set() }
-                        return .delivered(n)
+                        return .delivered(number)
                     }
-                    .cancellable(id: "work", cancelInFlight: n == 2)
+                    .cancellable(id: "work", cancelInFlight: number == 2)
                 case .cancel:
                     return Effect<Action>.cancel(id: "work")
-                case .delivered(let n):
-                    state.delivered.append(n)
+                case .delivered(let number):
+                    state.delivered.append(number)
                     return .none
                 }
             },
