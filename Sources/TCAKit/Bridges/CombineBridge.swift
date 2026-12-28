@@ -54,24 +54,72 @@ public extension Publisher where Failure == Never {
     ///
     /// - Returns: A TCAKit effect that will send the publisher's output as an action
     func eraseToEffect() -> Effect<Output> {
-        return Effect.task(
-            operation: {
-                await withCheckedContinuation { continuation in
-                    var cancellable: AnyCancellable?
-                    cancellable = self
-                        .sink(
-                            receiveCompletion: { _ in
-                                cancellable?.cancel()
-                            },
-                            receiveValue: { value in
-                                continuation.resume(returning: value)
-                                cancellable?.cancel()
-                            }
-                        )
-                }
-            },
-            transform: { $0 }
-        )
+        let publisher = self
+        return Effect { await firstValue(of: publisher) }
+    }
+}
+
+/// Resumes its continuation at most once, whichever event arrives first.
+private final class SingleResume<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Value?, Never>?
+    private var cancellable: AnyCancellable?
+    private var isDone = false
+
+    func install(_ continuation: CheckedContinuation<Value?, Never>) {
+        lock.lock()
+        if isDone {
+            lock.unlock()
+            continuation.resume(returning: nil)
+        } else {
+            self.continuation = continuation
+            lock.unlock()
+        }
+    }
+
+    func setCancellable(_ newValue: AnyCancellable) {
+        lock.lock()
+        if isDone {
+            lock.unlock()
+            newValue.cancel()
+        } else {
+            cancellable = newValue
+            lock.unlock()
+        }
+    }
+
+    func finish(with value: Value?) {
+        lock.lock()
+        if isDone {
+            lock.unlock()
+            return
+        }
+        isDone = true
+        let continuation = self.continuation
+        let cancellable = self.cancellable
+        self.continuation = nil
+        self.cancellable = nil
+        lock.unlock()
+        cancellable?.cancel()
+        continuation?.resume(returning: value)
+    }
+}
+
+/// Returns the first value of a publisher, or nil if it finishes, fails or is cancelled first.
+@available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, *)
+private func firstValue<P: Publisher>(of publisher: P) async -> P.Output? {
+    let box = SingleResume<P.Output>()
+    return await withTaskCancellationHandler {
+        await withCheckedContinuation { (continuation: CheckedContinuation<P.Output?, Never>) in
+            box.install(continuation)
+            let cancellable = publisher.sink(
+                receiveCompletion: { _ in box.finish(with: nil) },
+                receiveValue: { box.finish(with: $0) }
+            )
+            box.setCancellable(cancellable)
+        }
+    } onCancel: {
+        box.finish(with: nil)
     }
 }
 
@@ -82,30 +130,8 @@ public extension Publisher where Failure: Error {
     ///
     /// - Returns: A TCAKit effect that will send the publisher's output as an action or handle errors
     func eraseToEffect() -> Effect<Output> {
-        return Effect.task(
-            operation: {
-                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Output, Error>) in
-                    var cancellable: AnyCancellable?
-                    cancellable = self
-                        .sink(
-                            receiveCompletion: { completion in
-                                switch completion {
-                                case .finished:
-                                    break
-                                case .failure(let error):
-                                    continuation.resume(throwing: error)
-                                }
-                                cancellable?.cancel()
-                            },
-                            receiveValue: { value in
-                                continuation.resume(returning: value)
-                                cancellable?.cancel()
-                            }
-                        )
-                }
-            },
-            transform: { $0 }
-        )
+        let publisher = self
+        return Effect { await firstValue(of: publisher) }
     }
 }
 
