@@ -7,17 +7,13 @@
 import Foundation
 import Combine
 
-// Import types from other modules to ensure CI compatibility
-// Note: In a single Swift module, these imports are technically not needed,
-// but they help with clarity and ensure proper compilation across different environments
-
 /// A store that manages state and handles actions using a reducer
 ///
 /// The Store is the central component of the TCA architecture. It holds the current state,
 /// processes actions through a reducer, and publishes state changes for UI observation.
 ///
-/// - State: The type of state managed by this store (must be a struct)
-/// - Action: The type of actions this store can handle (must be an enum)
+/// - State: The type of state managed by this store
+/// - Action: The type of actions this store can handle
 @available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, *)
 @MainActor
 public final class Store<State, Action>: ObservableObject {
@@ -53,6 +49,19 @@ public final class Store<State, Action>: ObservableObject {
     }
 
     /// Sends an action to the store for processing
+    ///
+    /// The action is run through the reducer immediately, then the returned effect is started.
+    /// Effects are managed as follows:
+    /// - An effect without a cancellation id shares a single slot: sending an action
+    ///   cancels the previous effect that has no cancellation id before the new effect starts.
+    /// - An effect with a cancellation id is tracked under that id, independently of
+    ///   the id-less slot and of other ids. If `cancelInFlight` is true, any in-flight
+    ///   effect with the same id is cancelled before the new one starts; otherwise the
+    ///   new effect replaces the tracking entry and the older task keeps running untracked.
+    /// - A cancellation request effect cancels the in-flight effect with its id and
+    ///   starts nothing new.
+    ///
+    /// If an effect produces an action, that action is sent back to the store.
     ///
     /// - Parameter action: The action to send
     @MainActor
@@ -103,6 +112,11 @@ public final class Store<State, Action>: ObservableObject {
 
     /// Creates a scoped store that only sees a portion of the parent state and actions
     ///
+    /// This variant has no way to map parent actions back to local actions, so the
+    /// output action of the parent effect is dropped: the effect still runs, but
+    /// nothing is fed back into the scoped store. Cancellation metadata is also not
+    /// carried over. Use `scope(state:action:toLocalAction:)` to localize effect output.
+    ///
     /// - Parameters:
     ///   - toLocalState: A function that extracts local state from parent state
     ///   - fromLocalAction: A function that embeds local actions into parent actions
@@ -146,6 +160,10 @@ public final class Store<State, Action>: ObservableObject {
     }
 
     /// Creates a scoped store that maps parent effects back into local actions using an extractor
+    ///
+    /// The parent effect's output is passed through `toLocalAction`; if it returns nil
+    /// the output is dropped. The effect's cancellation id, `cancelInFlight` flag and
+    /// cancellation-request status are preserved.
     ///
     /// - Parameters:
     ///   - toLocalState: Extracts local state from parent state
