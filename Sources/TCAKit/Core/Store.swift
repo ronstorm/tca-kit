@@ -87,21 +87,28 @@ public final class Store<State, Action>: ObservableObject {
         }
 
         // Run the new effect
+        // The task's own handle, so it can tell whether it was cancelled and
+        // whether the dictionary entry still belongs to it.
+        let box = TaskBox()
         let task = Task { [weak self] in
             guard let self = self else { return }
 
-            if let nextAction = await effect.run() {
+            let nextAction = await effect.run()
+            let cancelled = box.task?.isCancelled ?? false
+
+            if let nextAction = nextAction, !cancelled {
                 await MainActor.run {
                     self.send(nextAction)
                 }
             }
 
-            // Cleanup when finished
-            if let id = effect.cancellationId {
-                // Clear the task from the dictionary when it completes
+            // Cleanup when finished, only if the entry is still this task
+            if let id = effect.cancellationId, let mine = box.task,
+               self.inflightTasksByID[id] == mine {
                 self.inflightTasksByID[id] = nil
             }
         }
+        box.task = task
 
         if let id = effect.cancellationId {
             inflightTasksByID[id] = task
@@ -218,6 +225,12 @@ public final class Store<State, Action>: ObservableObject {
         effectTask?.cancel()
         inflightTasksByID.values.forEach { $0.cancel() }
     }
+}
+
+/// Holds a reference to a task so the task body can refer to itself.
+@MainActor
+private final class TaskBox {
+    var task: Task<Void, Never>?
 }
 
 // MARK: - Store Utilities
