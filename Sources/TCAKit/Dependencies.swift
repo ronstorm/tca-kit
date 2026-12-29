@@ -65,10 +65,7 @@ public struct Dependencies {
     public init(
         date: @escaping () -> Date = { Date() },
         uuid: @escaping () -> UUID = { UUID() },
-        httpClient: @escaping (URL) async throws -> Data = { url in
-            let (data, _) = try await URLSession.shared.data(from: url)
-            return data
-        }
+        httpClient: @escaping (URL) async throws -> Data = Dependencies().httpClient
     ) {
         self.date = date
         self.uuid = uuid
