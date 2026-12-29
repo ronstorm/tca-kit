@@ -38,6 +38,19 @@ import Foundation
 ///     // ...
 /// }
 /// ```
+///
+/// To replace a single dependency, use `with(_:_:)`. It returns a modified copy that keeps
+/// the other dependencies, and the value it is called on does not change.
+///
+/// ```swift
+/// import Foundation
+/// import TCAKit
+///
+/// let original = Dependencies()
+/// let fixedDate = original.with(\.date, { Date(timeIntervalSince1970: 0) })
+/// // fixedDate.uuid and fixedDate.httpClient are the same as in original,
+/// // and original.date still returns the current date.
+/// ```
 @available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, *)
 public struct Dependencies {
 
