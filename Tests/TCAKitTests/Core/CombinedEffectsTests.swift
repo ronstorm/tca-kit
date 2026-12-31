@@ -57,11 +57,11 @@ private func onTrigger(_ trigger: CombinedStep, _ effect: Effect<CombinedStep>) 
     return { _, action, _ in action == trigger ? effect : .none }
 }
 
-/// Waits a while, then yields `action`. Sets `cancelled` if the wait is cut short by cancellation.
-private func delayed(_ action: CombinedStep, cancelled: CombinedFlag? = nil) -> Effect<CombinedStep> {
+/// Waits `delay` milliseconds, then yields `action`. Sets `cancelled` if the wait is cut short by cancellation.
+private func delayed(_ action: CombinedStep, cancelled: CombinedFlag? = nil, delay: Int = 300) -> Effect<CombinedStep> {
     return Effect<CombinedStep> {
         do {
-            try await Task.sleep(nanoseconds: 300_000_000)
+            try await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000)
         } catch {
             cancelled?.set()
         }
@@ -114,8 +114,7 @@ private func makeStore(_ reducer: @escaping Reducer<[String], CombinedStep>) -> 
 
         #expect(await waitUntil { store.state.count == 2 })
         #expect(store.state.sorted() == ["first", "second"])
-        // Neither effect was cancelled by the other for taking the id-less slot
-        #expect(!cancelled.isSet)
+        #expect(!cancelled.isSet) // Neither effect was cancelled for taking the id-less slot
     }
 
     @Test @MainActor func cancellingOneIDStopsOnlyThatEffect() async {
@@ -123,7 +122,8 @@ private func makeStore(_ reducer: @escaping Reducer<[String], CombinedStep>) -> 
         let store = makeStore(ReducerUtilities.combine(
             recorder,
             onTrigger(.start, delayed(.record("a"), cancelled: cancelledA).cancellable(id: "A")),
-            onTrigger(.start, delayed(.record("b")).cancellable(id: "B")),
+            // Slower than "a", so "a" would have arrived first if it were not cancelled
+            onTrigger(.start, delayed(.record("b"), delay: 600).cancellable(id: "B")),
             onTrigger(.stop, Effect<CombinedStep>.cancel(id: "A"))
         ))
 
@@ -132,7 +132,6 @@ private func makeStore(_ reducer: @escaping Reducer<[String], CombinedStep>) -> 
 
         #expect(await waitUntil { cancelledA.isSet })
         #expect(await waitUntil { store.state == ["b"] })
-        #expect(store.state == ["b"])
     }
 
     @Test @MainActor func cancellationRequestFromOneReducerStopsRunningEffectOfAnother() async {
@@ -140,13 +139,15 @@ private func makeStore(_ reducer: @escaping Reducer<[String], CombinedStep>) -> 
         let store = makeStore(ReducerUtilities.combine(
             recorder,
             onTrigger(.start, delayed(.record("x"), cancelled: cancelled).cancellable(id: "X")),
-            onTrigger(.start, Effect<CombinedStep>.cancel(id: "X"))
+            onTrigger(.start, Effect<CombinedStep>.cancel(id: "X")),
+            // A sentinel that arrives after "x" would have, if "x" had not been cancelled
+            onTrigger(.start, delayed(.record("sentinel"), delay: 900))
         ))
 
         store.send(.start)
 
         #expect(await waitUntil { cancelled.isSet })
-        #expect(store.state.isEmpty)
+        #expect(await waitUntil { store.state == ["sentinel"] })
     }
 
     @Test @MainActor func cancelInFlightOfCombinedEffectCancelsEarlierEffectWithSameID() async {
@@ -162,15 +163,17 @@ private func makeStore(_ reducer: @escaping Reducer<[String], CombinedStep>) -> 
         let store = makeStore(ReducerUtilities.combine(
             recorder,
             onTrigger(.start, delayed(.record("old"), cancelled: oldCancelled).cancellable(id: "S")),
-            replaceWithCancelInFlight
+            replaceWithCancelInFlight,
+            // A sentinel that arrives after "old" would have, if "old" had not been cancelled
+            onTrigger(.next, delayed(.record("sentinel"), delay: 900))
         ))
 
         store.send(.start)
         store.send(.next)
 
         #expect(await waitUntil { oldCancelled.isSet })
-        #expect(await waitUntil { store.state.count == 2 })
-        #expect(store.state.sorted() == ["new1", "new2"])
+        #expect(await waitUntil { store.state.count == 3 })
+        #expect(store.state.sorted() == ["new1", "new2", "sentinel"])
     }
 
     @Test @MainActor func scopedStoreRunsCombinedEffectAndCancelsOneByID() async {
@@ -178,7 +181,7 @@ private func makeStore(_ reducer: @escaping Reducer<[String], CombinedStep>) -> 
         let parent = makeStore(ReducerUtilities.combine(
             recorder,
             onTrigger(.start, delayed(.record("a"), cancelled: cancelledA).cancellable(id: "A")),
-            onTrigger(.start, delayed(.record("b")).cancellable(id: "B")),
+            onTrigger(.start, delayed(.record("b"), delay: 600).cancellable(id: "B")),
             onTrigger(.stop, Effect<CombinedStep>.cancel(id: "A"))
         ))
         let local = parent.scope(state: keepState, action: keepAction, toLocalAction: keepMapped)
@@ -188,7 +191,6 @@ private func makeStore(_ reducer: @escaping Reducer<[String], CombinedStep>) -> 
 
         #expect(await waitUntil { cancelledA.isSet })
         #expect(await waitUntil { local.state == ["b"] })
-        #expect(local.state == ["b"])
     }
 
     @Test @MainActor func scopedStoreWithoutExtractorRunsEveryEffect() async {
@@ -239,14 +241,16 @@ private func makeStore(_ reducer: @escaping Reducer<[String], CombinedStep>) -> 
         let store = makeStore(ReducerUtilities.combine(
             recorder,
             grouped,
-            onTrigger(.stop, Effect<CombinedStep>.cancel(id: "G"))
+            onTrigger(.stop, Effect<CombinedStep>.cancel(id: "G")),
+            // A sentinel that arrives after both parts would have, if neither had been cancelled
+            onTrigger(.start, delayed(.record("sentinel"), delay: 900))
         ))
 
         store.send(.start)
         store.send(.stop)
 
         #expect(await waitUntil { cancelledOne.isSet && cancelledTwo.isSet })
-        #expect(store.state.isEmpty)
+        #expect(await waitUntil { store.state == ["sentinel"] })
     }
 
     @Test @MainActor func combiningOnlyNoneEffectsIsNoneAndLeavesRunningEffectAlone() async {
@@ -321,8 +325,7 @@ private func makeStore(_ reducer: @escaping Reducer<[String], CombinedStep>) -> 
 
         #expect(await waitUntil { started.isSet })
         #expect(await waitUntil { store.state == ["quick"] })
-        // Stop the never-ending part so that it does not outlive the test
-        store.send(.stop)
+        store.send(.stop) // Stops the never-ending part so that it does not outlive the test
     }
 
     @Test @MainActor func runningEffectKeepsStoreAliveUntilItsActionIsSent() async {
@@ -336,7 +339,7 @@ private func makeStore(_ reducer: @escaping Reducer<[String], CombinedStep>) -> 
             return base(&state, action, dependencies)
         }
         var store: Store<[String], CombinedStep>? = makeStore(reducer)
-        weak var weakStore = store
+        weak let weakStore = store
 
         store?.send(.start)
         // The caller drops its last reference while the effect is still running
