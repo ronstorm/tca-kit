@@ -18,52 +18,107 @@ import Foundation
 ///
 /// ## Usage
 ///
-/// ```swift
-/// func testCounter() async throws {
-///     let store = TestStore(
-///         initialState: CounterState(count: 0),
-///         reducer: counterReducer,
-///         dependencies: Dependencies.test
-///     )
+/// This example, for Swift Testing, assumes the file imports that framework and TCAKit.
 ///
-///     await store
-///         .send(.increment) { state in
-///             state.count = 1
-///         }
-///         .send(.increment) { state in
-///             state.count = 2
-///         }
-///         .finish()
+/// ```swift
+/// struct CounterState: Equatable { var count = 0 }
+/// enum CounterAction: Equatable { case increment }
+///
+/// let counterReducer: Reducer<CounterState, CounterAction> = { state, _, _ in
+///     state.count += 1
+///     return .none
+/// }
+///
+/// @Suite struct CounterTests {
+///     @Test @MainActor func counts() async {
+///         let store = await TestStore(
+///             initialState: CounterState(),
+///             reducer: counterReducer,
+///             dependencies: Dependencies.test,
+///             onFailure: { failure in
+///                 Issue.record(
+///                     Comment(rawValue: failure.message),
+///                     sourceLocation: SourceLocation(
+///                         fileID: String(describing: failure.fileID),
+///                         filePath: String(describing: failure.filePath),
+///                         line: Int(failure.line),
+///                         column: Int(failure.column)
+///                     )
+///                 )
+///             }
+///         )
+///
+///         _ = await store
+///             .send(.increment) { state in state.count = 1 }
+///             .send(.increment) { state in state.count = 2 }
+///     }
 /// }
 /// ```
 ///
 /// ## Effect Testing
 ///
-/// ```swift
-/// func testDataLoading() async throws {
-///     let store = TestStore(
-///         initialState: AppState(),
-///         reducer: appReducer,
-///         dependencies: Dependencies.test
-///     )
+/// This example, for XCTest, assumes the file imports that framework and TCAKit.
 ///
-///     await store
-///         .send(.loadData) { state in
-///             state.isLoading = true
-///         }
-///         .receive(.dataLoaded("test data")) { state in
-///             state.isLoading = false
-///             state.data = "test data"
-///         }
-///         .finish()
+/// ```swift
+/// struct LoaderState: Equatable {
+///     var isLoading = false
+///     var data = ""
+/// }
+///
+/// enum LoaderAction: Equatable {
+///     case load
+///     case dataLoaded(String)
+/// }
+///
+/// let loaderReducer: Reducer<LoaderState, LoaderAction> = { state, action, _ in
+///     if case .dataLoaded(let data) = action {
+///         state.isLoading = false
+///         state.data = data
+///         return .none
+///     }
+///     state.isLoading = true
+///     return Effect.send(.dataLoaded("test data"))
+/// }
+///
+/// @MainActor
+/// final class LoaderTests: XCTestCase {
+///     func testDataLoading() async {
+///         let store = await TestStore(
+///             initialState: LoaderState(),
+///             reducer: loaderReducer,
+///             dependencies: Dependencies.test,
+///             onFailure: { failure in
+///                 XCTFail(failure.message, file: failure.filePath, line: failure.line)
+///             }
+///         )
+///
+///         _ = await store
+///             .send(.load) { state in state.isLoading = true }
+///             .receive(.dataLoaded("test data")) { state in
+///                 state.isLoading = false
+///                 state.data = "test data"
+///             }
+///     }
 /// }
 /// ```
+///
+/// ## Failed assertions
+///
+/// When the state after `send` or `receive` doesn't match the assertion, TestStore reports the
+/// failure to the `onFailure` handler passed to `init`. It calls the handler once, synchronously,
+/// from the failing call, and then returns normally, so the test and the other tests go on. The
+/// handler gets a `TestStoreFailure` with the expected and the actual state and the location of
+/// the failing call. After a failure, `state` and the recorded step hold the store's actual state.
+///
+/// Without `onFailure`, a failed assertion stops the process with `fatalError`. Pass `onFailure`
+/// to report failures to your test framework instead.
 @available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, *)
 public final class TestStore<State, Action> {
     private let store: Store<State, Action>
     private var transcript: [TestStep<State, Action>] = []
     private var currentState: State
     private let dependencies: Dependencies
+    private let onFailure: ((TestStoreFailure) -> Void)?
 
     /// Creates a TestStore for testing
     ///
@@ -71,14 +126,19 @@ public final class TestStore<State, Action> {
     ///   - initialState: The initial state for testing
     ///   - reducer: The reducer function to test
     ///   - dependencies: The dependencies to use (typically Dependencies.test)
+    ///   - onFailure: Called once, synchronously, for each failed `send` or `receive` assertion.
+    ///     Pass a handler that reports to your test framework. If it is nil, a failed assertion
+    ///     stops the process with `fatalError`.
     @MainActor
     public init(
         initialState: State,
         reducer: @escaping Reducer<State, Action>,
-        dependencies: Dependencies
+        dependencies: Dependencies,
+        onFailure: ((TestStoreFailure) -> Void)? = nil
     ) {
         self.dependencies = dependencies
         self.currentState = initialState
+        self.onFailure = onFailure
         self.store = Store(
             initialState: initialState,
             reducer: reducer,
@@ -88,14 +148,26 @@ public final class TestStore<State, Action> {
 
     /// Sends an action and asserts the resulting state change
     ///
+    /// If the assertion fails, the failure is reported to `onFailure`, or the process stops
+    /// if there is no `onFailure`. The location parameters default to the call site, so the
+    /// failure points at the test's line.
+    ///
     /// - Parameters:
     ///   - action: The action to send
     ///   - assert: A closure that asserts the expected state change
+    ///   - fileID: The file ID of the call, reported on failure
+    ///   - filePath: The file path of the call, reported on failure
+    ///   - line: The line of the call, reported on failure
+    ///   - column: The column of the call, reported on failure
     /// - Returns: Self for method chaining
     @MainActor
     public func send(
         _ action: Action,
-        assert: @escaping (inout State) -> Void
+        assert: @escaping (inout State) -> Void,
+        fileID: StaticString = #fileID,
+        filePath: StaticString = #filePath,
+        line: UInt = #line,
+        column: UInt = #column
     ) async -> TestStore<State, Action> {
         let previousState = currentState
 
@@ -106,6 +178,22 @@ public final class TestStore<State, Action> {
         var newState = await store.state
         assert(&newState)
 
+        // Verify the state matches our assertion
+        if !areStatesEqual(previousState, newState) {
+            // The assertion modified the state, so we need to verify it matches the actual state
+            let actualState = await store.state
+            if !areStatesEqual(newState, actualState) {
+                reportFailure(TestStoreFailure(
+                    message: failureMessage(expected: newState, actual: actualState),
+                    fileID: fileID,
+                    filePath: filePath,
+                    line: line,
+                    column: column
+                ))
+                newState = actualState
+            }
+        }
+
         // Record the test step
         let step = TestStep<State, Action>(
             type: .send,
@@ -115,15 +203,6 @@ public final class TestStore<State, Action> {
             timestamp: Date()
         )
         transcript.append(step)
-
-        // Verify the state matches our assertion
-        if !areStatesEqual(previousState, newState) {
-            // The assertion modified the state, so we need to verify it matches the actual state
-            let actualState = await store.state
-            if !areStatesEqual(newState, actualState) {
-                fatalError("State assertion failed. Expected: \(newState), Actual: \(actualState)")
-            }
-        }
 
         currentState = newState
         return self
@@ -136,14 +215,25 @@ public final class TestStore<State, Action> {
     /// so that the action isn't applied again. This can't undo an effect that has already sent
     /// its action, and it doesn't stop effects that have a cancellation id.
     ///
+    /// If the assertion fails, the failure is reported to `onFailure`, or the process stops
+    /// if there is no `onFailure`. The location parameters default to the call site.
+    ///
     /// - Parameters:
     ///   - action: The action to receive
     ///   - assert: A closure that asserts the expected state change
+    ///   - fileID: The file ID of the call, reported on failure
+    ///   - filePath: The file path of the call, reported on failure
+    ///   - line: The line of the call, reported on failure
+    ///   - column: The column of the call, reported on failure
     /// - Returns: Self for method chaining
     @MainActor
     public func receive(
         _ action: Action,
-        assert: @escaping (inout State) -> Void
+        assert: @escaping (inout State) -> Void,
+        fileID: StaticString = #fileID,
+        filePath: StaticString = #filePath,
+        line: UInt = #line,
+        column: UInt = #column
     ) async -> TestStore<State, Action> {
         let previousState = currentState
 
@@ -155,6 +245,19 @@ public final class TestStore<State, Action> {
         var newState = await store.state
         assert(&newState)
 
+        // Verify the state matches our assertion
+        let actualState = await store.state
+        if !areStatesEqual(newState, actualState) {
+            reportFailure(TestStoreFailure(
+                message: failureMessage(expected: newState, actual: actualState),
+                fileID: fileID,
+                filePath: filePath,
+                line: line,
+                column: column
+            ))
+            newState = actualState
+        }
+
         // Record the test step
         let step = TestStep<State, Action>(
             type: .receive,
@@ -164,12 +267,6 @@ public final class TestStore<State, Action> {
             timestamp: Date()
         )
         transcript.append(step)
-
-        // Verify the state matches our assertion
-        let actualState = await store.state
-        if !areStatesEqual(newState, actualState) {
-            fatalError("State assertion failed. Expected: \(newState), Actual: \(actualState)")
-        }
 
         currentState = newState
         return self
@@ -193,6 +290,23 @@ public final class TestStore<State, Action> {
     }
 
     // MARK: - Private Helpers
+
+    /// Reports a failed assertion to `onFailure`, synchronously, from the calling `send` or `receive`.
+    /// Without `onFailure` there is no way to reach the running test, so the process stops instead.
+    @MainActor
+    private func reportFailure(_ failure: TestStoreFailure) {
+        guard let onFailure else {
+            fatalError(
+                "\(failure.message). No onFailure handler was set, so the process stops here. "
+                    + "Pass onFailure to TestStore.init to report this failure to your test instead."
+            )
+        }
+        onFailure(failure)
+    }
+
+    private func failureMessage(expected: State, actual: State) -> String {
+        return "State assertion failed. Expected: \(expected), Actual: \(actual)"
+    }
 
     private func areStatesEqual(_ lhs: State, _ rhs: State) -> Bool {
         // For now, we'll use a simple approach
