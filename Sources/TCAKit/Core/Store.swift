@@ -37,6 +37,16 @@ public final class Store<State, Action>: ObservableObject {
     /// In-flight effects keyed by cancellation id
     var inflightTasksByID: [AnyHashable: TaskBox] = [:]
 
+    /// Set by `TestStore`. When true, an action an effect produces is appended to `heldActions`
+    /// instead of being sent, so it is applied only when `takeHeldAction` takes it.
+    var holdsEffectActions = false
+
+    /// Actions produced by effects while `holdsEffectActions` is set, in order of arrival and not yet taken
+    var heldActions: [HeldEffectAction<Action>] = []
+
+    /// Callers of `takeHeldAction` that are waiting for the next held action, oldest first
+    var arrivalWaiters: [ArrivalWaiter] = []
+
     /// The observation of the parent store's state, kept by the scoped store that it updates.
     /// Deallocating the scoped store cancels it.
     private var parentObservation: AnyCancellable?
@@ -90,9 +100,12 @@ public final class Store<State, Action>: ObservableObject {
     /// the reducer handling one of its earlier actions, the actions not yet sent are dropped. Until
     /// its last action is sent, such an effect stays tracked under its id. An effect without a
     /// cancellation id still sends all its actions, even when it is cancelled by the next id-less
-    /// effect. After `discardEffectsWithoutID()`, no further action of a discarded effect is sent.
-    /// A running effect keeps the store alive until it finishes or is cancelled, so its actions
+    /// effect. A running effect keeps the store alive until it finishes or is cancelled, so its actions
     /// are still sent after the caller drops its last reference to the store.
+    ///
+    /// While `holdsEffectActions` is set (by `TestStore`), an action an effect produces is held
+    /// instead of sent, and it is applied only when `takeHeldAction` takes it. An effect with an
+    /// id stays tracked until its held actions are taken, and cancelling its id drops them.
     ///
     /// - Parameter action: The action to send
     @MainActor

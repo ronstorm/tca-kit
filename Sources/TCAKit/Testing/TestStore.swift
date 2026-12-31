@@ -110,16 +110,24 @@ import Foundation
 /// leaves out fails the test, even when the closure makes other changes. An empty closure
 /// asserts that nothing changed.
 ///
-/// States are compared with `==` when `State` is Equatable at run time, and otherwise by their
-/// `String(describing:)` text, which a custom description can leave incomplete.
+/// States and actions are compared with `==` when they are Equatable at run time, and otherwise
+/// by their `String(describing:)` text, which a custom description can leave incomplete.
+///
+/// ## Received actions
+///
+/// An action that an effect sends is not applied when the effect produces it. TestStore holds it,
+/// in order of arrival, until `receive` takes it, so the state that each `send` and `receive` starts
+/// from does not depend on timing. An effect with a cancellation id stays in flight until its held
+/// actions are received, and cancelling that id drops them.
 ///
 /// ## Failed assertions
 ///
-/// When the state after `send` or `receive` doesn't match the assertion, TestStore reports the
-/// failure to the `onFailure` handler passed to `init`. It calls the handler once, synchronously,
-/// from the failing call, and then returns normally, so the test and the other tests go on. The
-/// handler gets a `TestStoreFailure` with the expected and the actual state and the location of
-/// the failing call. After a failure, `state` and the recorded step hold the store's actual state.
+/// When the state after `send` or `receive` doesn't match the assertion, or when `receive` gets a
+/// different action or none in time, TestStore reports the failure to the `onFailure` handler passed
+/// to `init`. It calls the handler once, synchronously, from the failing call, and then returns
+/// normally, so the test and the other tests go on. The handler gets a `TestStoreFailure` with the
+/// expected and the actual state and the location of the failing call. After a failure, `state` and
+/// the recorded step hold the store's actual state.
 ///
 /// Without `onFailure`, a failed assertion stops the process with `fatalError`. Pass `onFailure`
 /// to report failures to your test framework instead.
@@ -130,6 +138,12 @@ public final class TestStore<State, Action> {
     private var currentState: State
     private let dependencies: Dependencies
     private let onFailure: ((TestStoreFailure) -> Void)?
+
+    /// The number of effect actions that are held and not yet received. Internal, for tests of TestStore.
+    @MainActor
+    var heldActionCount: Int {
+        store.heldActions.count
+    }
 
     /// Creates a TestStore for testing
     ///
@@ -155,6 +169,7 @@ public final class TestStore<State, Action> {
             reducer: reducer,
             dependencies: dependencies
         )
+        self.store.holdsEffectActions = true
     }
 
     /// Sends an action and asserts the resulting state change
@@ -162,6 +177,9 @@ public final class TestStore<State, Action> {
     /// The assert closure is applied to the state from before the action, and the result must
     /// equal the actual state. Every change the action makes must be asserted; an empty closure
     /// asserts that nothing changed. States are compared as described in `TestStore`.
+    ///
+    /// Effects that the action starts may send actions. They are held, not applied, until `receive`
+    /// takes them, so this send's state does not include them.
     ///
     /// If the assertion fails, the failure is reported to `onFailure`, or the process stops
     /// if there is no `onFailure`. The location parameters default to the call site, so the
@@ -195,37 +213,31 @@ public final class TestStore<State, Action> {
         let newState = await verifiedState(
             expected: expectedState, fileID: fileID, filePath: filePath, line: line, column: column
         )
-
-        // Record the test step
-        let step = TestStep<State, Action>(
-            type: .send,
-            action: action,
-            previousState: previousState,
-            newState: newState,
-            timestamp: Date()
-        )
-        transcript.append(step)
-
-        currentState = newState
+        recordStep(.send, action, previousState: previousState, newState: newState)
         return self
     }
 
-    /// Receives an action (typically from an effect) and asserts the resulting state change
+    /// Receives the next action that an effect sends, and asserts the resulting state change
     ///
-    /// The action is sent to the store here, in place of the effect that would have sent it.
-    /// Every unfinished effect without a cancellation id is cancelled and its action dropped,
-    /// so that the action isn't applied again. This can't undo an effect that has already sent
-    /// its action, and it doesn't stop effects that have a cancellation id.
+    /// Held actions are received in order of arrival (see `TestStore`). `receive` takes the oldest
+    /// held action, or waits for the next one for up to `timeout` seconds. The wait does not block
+    /// the main actor, and it returns as soon as an action arrives. The default of 2 seconds is
+    /// only the longest wait, so a received action returns at once.
     ///
-    /// The assert closure is applied to the state from before the action, and the result must
-    /// equal the actual state. Every change the action makes must be asserted; an empty closure
-    /// asserts that nothing changed. States are compared as described in `TestStore`.
+    /// - If the action arrived is `action`, it is applied through the reducer, which starts the effect
+    ///   it returns, and the assert closure is checked as in `send`: from the state before the action,
+    ///   with every change asserted. Actions are compared as described in `TestStore`.
+    /// - If a different action arrives, one failure names both actions. The action that arrived is
+    ///   still applied once and recorded in the transcript, but the state is not compared.
+    /// - If no action arrives in time, one failure is reported. Nothing is applied, the state is left
+    ///   as it was, and no step is recorded.
     ///
-    /// If the assertion fails, the failure is reported to `onFailure`, or the process stops
-    /// if there is no `onFailure`. The location parameters default to the call site.
+    /// Failures are reported as described in `TestStore`, and the location parameters default to the
+    /// call site.
     ///
     /// - Parameters:
     ///   - action: The action to receive
+    ///   - timeout: The longest time, in seconds, to wait for an action. Defaults to 2.
     ///   - assert: A closure that asserts the expected state change
     ///   - fileID: The file ID of the call, reported on failure
     ///   - filePath: The file path of the call, reported on failure
@@ -235,40 +247,50 @@ public final class TestStore<State, Action> {
     @MainActor
     public func receive(
         _ action: Action,
+        timeout: TimeInterval = 2,
         assert: @escaping (inout State) -> Void,
         fileID: StaticString = #fileID,
         filePath: StaticString = #filePath,
         line: UInt = #line,
         column: UInt = #column
     ) async -> TestStore<State, Action> {
-        // The state just before the action is where the expected state starts
+        // The state just before the action is where the expected state starts. Held actions are not
+        // applied on arrival, so the state does not change while waiting.
         let previousState = await store.state
 
-        // Send the action to the store, instead of the effect it stands for
-        store.discardEffectsWithoutID()
-        store.send(action)
+        // Take the oldest held action, or wait for the next one
+        guard let arrived = await store.takeHeldAction(timeout: timeout) else {
+            reportFailure(
+                "Expected to receive \(action), but no action arrived within \(timeout) seconds",
+                fileID: fileID, filePath: filePath, line: line, column: column
+            )
+            return self
+        }
 
-        var expectedState = previousState
-        assert(&expectedState)
-        let newState = await verifiedState(
-            expected: expectedState, fileID: fileID, filePath: filePath, line: line, column: column
-        )
-
-        // Record the test step
-        let step = TestStep<State, Action>(
-            type: .receive,
-            action: action,
-            previousState: previousState,
-            newState: newState,
-            timestamp: Date()
-        )
-        transcript.append(step)
-
-        currentState = newState
+        // Apply the arrived action once, then check it against the expected one
+        store.send(arrived)
+        let newState: State
+        if valuesAreEqual(arrived, action) {
+            var expectedState = previousState
+            assert(&expectedState)
+            newState = await verifiedState(
+                expected: expectedState, fileID: fileID, filePath: filePath, line: line, column: column
+            )
+        } else {
+            reportFailure(
+                "Expected to receive \(action), but received \(arrived)",
+                fileID: fileID, filePath: filePath, line: line, column: column
+            )
+            newState = await store.state
+        }
+        recordStep(.receive, arrived, previousState: previousState, newState: newState)
         return self
     }
 
     /// Finishes the test and returns the transcript
+    ///
+    /// Actions that effects sent and that were never received are not failures. `finish` does not
+    /// report them, and they are not part of the transcript.
     ///
     /// - Returns: The test transcript
     public func finish() -> TestTranscript<State, Action> {
@@ -290,14 +312,22 @@ public final class TestStore<State, Action> {
     /// Reports a failed assertion to `onFailure`, synchronously, from the calling `send` or `receive`.
     /// Without `onFailure` there is no way to reach the running test, so the process stops instead.
     @MainActor
-    private func reportFailure(_ failure: TestStoreFailure) {
+    private func reportFailure(
+        _ message: String,
+        fileID: StaticString,
+        filePath: StaticString,
+        line: UInt,
+        column: UInt
+    ) {
         guard let onFailure else {
             fatalError(
-                "\(failure.message). No onFailure handler was set, so the process stops here. "
+                "\(message). No onFailure handler was set, so the process stops here. "
                     + "Pass onFailure to TestStore.init to report this failure to your test instead."
             )
         }
-        onFailure(failure)
+        onFailure(TestStoreFailure(
+            message: message, fileID: fileID, filePath: filePath, line: line, column: column
+        ))
     }
 
     /// Reports a mismatch between the expected and the actual state, and returns the actual state.
@@ -310,14 +340,11 @@ public final class TestStore<State, Action> {
         column: UInt
     ) async -> State {
         let actualState = await store.state
-        if !areStatesEqual(expectedState, actualState) {
-            reportFailure(TestStoreFailure(
-                message: failureMessage(expected: expectedState, actual: actualState),
-                fileID: fileID,
-                filePath: filePath,
-                line: line,
-                column: column
-            ))
+        if !valuesAreEqual(expectedState, actualState) {
+            reportFailure(
+                failureMessage(expected: expectedState, actual: actualState),
+                fileID: fileID, filePath: filePath, line: line, column: column
+            )
         }
         return actualState
     }
@@ -326,75 +353,36 @@ public final class TestStore<State, Action> {
         return "State assertion failed. Expected: \(expected), Actual: \(actual)"
     }
 
-    /// Compares with `==` when `State` is Equatable at run time, otherwise by description.
-    private func areStatesEqual(_ lhs: State, _ rhs: State) -> Bool {
-        if let lhsEquatable = lhs as? any Equatable, let rhsEquatable = rhs as? any Equatable {
-            return Self.isEqual(lhsEquatable, rhsEquatable)
-        }
-        return String(describing: lhs) == String(describing: rhs)
-    }
-
-    /// Opens the existential `lhs` to its concrete type, so that `==` can be used on it.
-    private static func isEqual<Value: Equatable>(_ lhs: Value, _ rhs: any Equatable) -> Bool {
-        guard let rhs = rhs as? Value else { return false }
-        return lhs == rhs
-    }
-}
-
-// MARK: - Test Transcript
-
-/// A transcript of test steps for debugging and documentation
-@available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, *)
-public struct TestTranscript<State, Action> {
-    public let steps: [TestStep<State, Action>]
-
-    public init(steps: [TestStep<State, Action>]) {
-        self.steps = steps
-    }
-
-    /// Returns a human-readable description of the test transcript
-    public var description: String {
-        var result = "Test Transcript:\n"
-        for (index, step) in steps.enumerated() {
-            result += "\(index + 1). \(step.description)\n"
-        }
-        return result
-    }
-}
-
-// MARK: - Test Step
-
-/// A single step in a test transcript
-@available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, *)
-public struct TestStep<State, Action> {
-    public enum StepType {
-        case send
-        case receive
-    }
-
-    public let type: StepType
-    public let action: Action
-    public let previousState: State
-    public let newState: State
-    public let timestamp: Date
-
-    public init(
-        type: StepType,
-        action: Action,
+    /// Records a step, and makes its new state the current state.
+    @MainActor
+    private func recordStep(
+        _ type: TestStep<State, Action>.StepType,
+        _ action: Action,
         previousState: State,
-        newState: State,
-        timestamp: Date
+        newState: State
     ) {
-        self.type = type
-        self.action = action
-        self.previousState = previousState
-        self.newState = newState
-        self.timestamp = timestamp
+        transcript.append(TestStep(
+            type: type,
+            action: action,
+            previousState: previousState,
+            newState: newState,
+            timestamp: Date()
+        ))
+        currentState = newState
     }
+}
 
-    /// Returns a human-readable description of this test step
-    public var description: String {
-        let actionType = type == .send ? "Send" : "Receive"
-        return "\(actionType) \(action) - State: \(previousState) → \(newState)"
+/// Compares with `==` when `Value` is Equatable at run time, otherwise by `String(describing:)`.
+/// Used for states and for actions.
+private func valuesAreEqual<Value>(_ lhs: Value, _ rhs: Value) -> Bool {
+    if let lhsEquatable = lhs as? any Equatable, let rhsEquatable = rhs as? any Equatable {
+        return isEqual(lhsEquatable, rhsEquatable)
     }
+    return String(describing: lhs) == String(describing: rhs)
+}
+
+/// Opens the existential `lhs` to its concrete type, so that `==` can be used on it.
+private func isEqual<Value: Equatable>(_ lhs: Value, _ rhs: any Equatable) -> Bool {
+    guard let rhs = rhs as? Value else { return false }
+    return lhs == rhs
 }
