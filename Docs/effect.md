@@ -4,11 +4,12 @@ Effects represent async side effects in TCAKit. They handle operations like netw
 
 ## Overview
 
-Effects:
-- Represent async operations
-- Can be cancelled
-- Return actions when complete
-- Run outside the main thread
+An `Effect<Action>`:
+- Describes async work that a reducer returns and the store starts after the reducer has run
+- Sends zero, one or several actions back to the store, each as soon as it is produced
+- Can be cancelled by a cancellation id
+
+The store runs on the main actor, and every action an effect sends goes through the reducer there. Where the operation itself runs depends on its isolation: a nonisolated async operation runs off the main actor, while code isolated to the main actor runs on it.
 
 ## Basic Effects
 
@@ -27,30 +28,30 @@ Send a single action:
 ```swift
 case .reset:
     state.count = 0
-    return .send(.dataLoaded)
+    return .send(.countWasReset)
 ```
 
 ## Async Effects
 
 ### Task Effect
-Run async operations:
+`.task(operation:transform:)` runs an async operation and turns its result into an action:
 
 ```swift
-case .loadData:
-    return .task {
-        let data = try await loadDataFromAPI()
-        return .dataLoaded(data)
-    }
+case .loadCachedData:
+    return .task(
+        operation: { await dependencies.dataService.cachedData() },
+        transform: { data in .dataLoaded(data) }
+    )
 ```
 
-### Task with Transform
-Transform the result:
+### Throwing Operations
+The operation can throw. If it does, the error is discarded and the effect sends nothing:
 
 ```swift
 case .loadUsers:
     return .task(
         operation: {
-            try await userService.loadUsers()
+            try await dependencies.userService.loadUsers()
         },
         transform: { users in
             .usersLoaded(users)
@@ -58,22 +59,24 @@ case .loadUsers:
     )
 ```
 
+To react to a failure, handle the error inside the operation (see [Error Handling](#error-handling)).
+
 ## Effect Cancellation
 
 ### Cancellable Effects
-Make effects cancellable:
+Give an effect a cancellation id with `.cancellable(id:cancelInFlight:)`:
 
 ```swift
 case .loadData:
-    return .task {
-        let data = try await loadDataFromAPI()
-        return .dataLoaded(data)
-    }
+    return .task(
+        operation: { await dependencies.dataService.cachedData() },
+        transform: { data in .dataLoaded(data) }
+    )
     .cancellable(id: "load-data")
 ```
 
 ### Cancel Effects
-Cancel specific effects:
+Cancel the effect with a given id:
 
 ```swift
 case .cancelLoad:
@@ -81,68 +84,109 @@ case .cancelLoad:
 ```
 
 ### Cancel In-Flight
-Cancel previous effects:
+Cancel the previous effect with the same id before starting the new one:
 
 ```swift
-case .loadData:
-    return .task {
-        let data = try await loadDataFromAPI()
-        return .dataLoaded(data)
-    }
+case .reloadData:
+    return .task(
+        operation: { await dependencies.dataService.cachedData() },
+        transform: { data in .dataLoaded(data) }
+    )
     .cancellable(id: "load-data", cancelInFlight: true)
 ```
 
+### Cancellation Rules
+These are the rules that `Store.send` follows.
+
+**`.none`** starts nothing and leaves every running effect alone.
+
+**Effects without an id** (any effect other than `.none` that has no cancellation id) share a single slot. Starting one cancels the previous effect without an id. That asks the previous operation to stop; if it produces actions anyway, they are still sent.
+
+**Effects with an id** are tracked under that id, independently of the slot for effects without an id and of other ids.
+- With `cancelInFlight: true`, the in-flight effect with the same id is cancelled before the new one starts.
+- Otherwise the new effect replaces the tracking entry, and the older one keeps running untracked, so a later cancellation of the id does not reach it.
+
+**Cancellation requests** (`.cancel(id:)`) cancel the in-flight effect with that id and start nothing.
+
+**Effects that send several actions** send them one at a time, in order, and each goes through the reducer before the next is sent.
+- With an id: if the effect is cancelled, by the store or by the reducer handling one of its earlier actions, the actions not yet sent are dropped. The effect stays tracked until its last action is sent.
+- Without an id: all its actions are still sent, even when the next effect without an id cancels it.
+
+**Combined effects** (see [Combine Reducers](reducer.md#combine-reducers)) are handled as if each of their effects were returned alone, in the order they were combined, and they run concurrently.
+- Effects without an id from one combined effect do not cancel each other. They take the single slot together, so the next effect without an id cancels all of them.
+- Each effect with an id is tracked under its own id, and its own `cancelInFlight` and cancellation requests apply.
+- `.cancellable(id:cancelInFlight:)` applied to the combined effect itself makes it one unit under that id: every part gets this id in place of its own, and a cancellation request inside it no longer cancels anything.
+
+A running effect keeps its store alive until it finishes or is cancelled.
+
 ## Effect Sequences
 
-Send multiple actions:
+`.sequence(_:)` takes an array of actions and sends all of them, in order:
 
 ```swift
 case .loadAllData:
-    return .sequence([
-        .send(.loadUsers),
-        .send(.loadPosts),
-        .send(.loadComments)
-    ])
+    return .sequence([.loadUsers, .loadPosts, .loadComments])
 ```
+
+Each action goes through the reducer before the next one is sent. An empty array sends nothing.
+
+If the reducer answers these actions with async effects, give each of those effects its own id. Without ids, each one cancels the one before it.
 
 ## Error Handling
 
-Handle errors in effects:
+A throwing operation that fails sends nothing, so catch the error inside the operation and return a failure action:
 
 ```swift
 case .loadData:
-    return .task {
-        do {
-            let data = try await loadDataFromAPI()
-            return .dataLoaded(data)
-        } catch {
-            return .loadFailed(error.localizedDescription)
-        }
-    }
+    return .task(
+        operation: { () async -> AppAction in
+            do {
+                let data = try await dependencies.dataService.loadData()
+                return .dataLoaded(data)
+            } catch {
+                return .loadFailed(error.localizedDescription)
+            }
+        },
+        transform: { action in action }
+    )
 ```
+
+An effect without an id that is cancelled by the next one still sends its actions. If its operation catches the resulting `CancellationError`, it sends the failure action.
 
 ## Real Examples
 
 ### Network Request
+Return a `Result` from the operation and let an action carry it:
+
 ```swift
 case .loadWeather:
     state.isLoading = true
-    return .task {
-        let weather = try await dependencies.weatherService.getCurrentWeather()
-        return .weatherLoaded(weather)
-    }
+    return .task(
+        operation: { () async -> Result<Weather, Error> in
+            do {
+                return .success(try await dependencies.weatherService.getCurrentWeather())
+            } catch {
+                return .failure(error)
+            }
+        },
+        transform: { result in .weatherResponse(result) }
+    )
     .cancellable(id: "weather", cancelInFlight: true)
 ```
 
 ### Debounced Search
+`cancelInFlight: true` cancels the previous wait on every keystroke. The cancelled sleep throws, so only the last wait sends `.performSearch`:
+
 ```swift
 case .searchTextChanged(let text):
     state.searchText = text
-    return .task {
-        try await Task.sleep(nanoseconds: 500_000_000) // 0.5 seconds
-        return .performSearch
-    }
-    .cancellable(id: "search")
+    return .task(
+        operation: {
+            try await Task.sleep(nanoseconds: 500_000_000) // 0.5 seconds
+        },
+        transform: { _ in .performSearch }
+    )
+    .cancellable(id: "search", cancelInFlight: true)
 ```
 
 ## Best Practices
