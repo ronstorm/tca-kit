@@ -33,6 +33,10 @@ public final class Store<State, Action>: ObservableObject {
     /// In-flight effects keyed by cancellation id
     var inflightTasksByID: [AnyHashable: TaskBox] = [:]
 
+    /// The observation of the parent store's state, kept by the scoped store that it updates.
+    /// Deallocating the scoped store cancels it.
+    private var parentObservation: AnyCancellable?
+
     /// Creates a new store with initial state and a reducer
     ///
     /// - Parameters:
@@ -95,6 +99,10 @@ public final class Store<State, Action>: ObservableObject {
     /// Cancellation metadata is also not carried over.
     /// Use `scope(state:action:toLocalAction:)` to localize effect output.
     ///
+    /// The scoped store keeps its parent alive, because its reducer needs the parent to handle
+    /// actions. The observation of parent state does not keep either store alive: it holds both
+    /// weakly and ends when the scoped store is deallocated.
+    ///
     /// - Parameters:
     ///   - toLocalState: A function that extracts local state from parent state
     ///   - fromLocalAction: A function that embeds local actions into parent actions
@@ -126,17 +134,7 @@ public final class Store<State, Action>: ObservableObject {
             dependencies: dependencies
         )
 
-        // Observe parent state changes and update local state
-        Task { [weak self, weak localStore] in
-            guard let self = self, let localStore = localStore else { return }
-
-            for await _ in self.$state.values {
-                await MainActor.run {
-                    localStore.state = toLocalState(self.state)
-                }
-            }
-        }
-
+        observeState(of: localStore, toLocalState: toLocalState)
         return localStore
     }
 
@@ -148,6 +146,10 @@ public final class Store<State, Action>: ObservableObject {
     /// on the main actor, one action at a time, so it may use main-actor state even when parts emit
     /// together. Each effect's cancellation id, `cancelInFlight` flag and cancellation-request status
     /// are preserved.
+    ///
+    /// The scoped store keeps its parent alive, because its reducer needs the parent to handle
+    /// actions. The observation of parent state does not keep either store alive: it holds both
+    /// weakly and ends when the scoped store is deallocated.
     ///
     /// - Parameters:
     ///   - toLocalState: Extracts local state from parent state
@@ -177,18 +179,30 @@ public final class Store<State, Action>: ObservableObject {
             dependencies: dependencies
         )
 
-        // Observe parent state changes and update local state
-        Task { [weak self, weak localStore] in
-            guard let self = self, let localStore = localStore else { return }
+        observeState(of: localStore, toLocalState: toLocalState)
+        return localStore
+    }
 
-            for await _ in self.$state.values {
-                await MainActor.run {
+    /// Keeps `localStore.state` in step with this store's state, without keeping either store alive.
+    ///
+    /// The subscription is stored on `localStore`, so deallocating it ends the observation. It holds
+    /// both stores weakly, and nothing waits on this store's state once the observation ends.
+    /// `@Published` delivers the new value in `willSet`, while `state` still holds the old one, and
+    /// possibly during a `send` on `localStore`. So each delivery, including the initial one made
+    /// when the subscription starts (which can be inside a change of this store's state), schedules
+    /// a main-actor task that reads this store's current state when it runs. Each such task copies
+    /// the newest state, so a task never writes an older state than one already applied.
+    private func observeState<LocalState, LocalAction>(
+        of localStore: Store<LocalState, LocalAction>,
+        toLocalState: @escaping (State) -> LocalState
+    ) {
+        localStore.parentObservation = $state
+            .sink { [weak self, weak localStore] _ in
+                Task { @MainActor [weak self, weak localStore] in
+                    guard let self, let localStore else { return }
                     localStore.state = toLocalState(self.state)
                 }
             }
-        }
-
-        return localStore
     }
 
     deinit {
