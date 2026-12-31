@@ -111,6 +111,7 @@ struct TestStoreTests {
                     state.count = 0
                 case .setMessage(let message):
                     state.message = message
+                    return .send(.setCount(42))
                 case .setCount(let count):
                     state.count = count
                 }

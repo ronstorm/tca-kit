@@ -5,8 +5,8 @@ import Foundation
 import Testing
 @testable import TCAKit
 
-/// `receive` sends the expected action itself, so the effect it stands for must not deliver
-/// the same action again.
+/// TestStore holds each action that an effect sends until `receive` takes it, and applies it then.
+/// So each action is applied exactly once, and the effect does not apply it a second time.
 @Suite struct TestStoreReceiveTests {
     struct ItemsState: Equatable {
         var items = 0
