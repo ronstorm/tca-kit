@@ -79,9 +79,10 @@ private func untilCancelled(_ action: CombinedStep, _ flag: CombinedFlag) -> Eff
     }
 }
 
-/// Runs until its store is gone, without ever producing an action.
-private func neverEnding() -> Effect<CombinedStep> {
+/// Sets `started` when it starts, then runs until it is cancelled, without producing an action.
+private func neverEnding(_ started: CombinedFlag) -> Effect<CombinedStep> {
     return Effect<CombinedStep> {
+        started.set()
         while !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 2_000_000)
         }
@@ -246,9 +247,11 @@ private func makeStore(_ reducer: @escaping Reducer<[String], CombinedStep>) -> 
         var scratch: [String] = []
         #expect(noneOnly(&scratch, .next, Dependencies()).isNone)
 
+        // The running effect has no id, so it holds the id-less slot that a non-.none result would take
+        let cancelled = CombinedFlag()
         let store = makeStore(ReducerUtilities.combine(
             recorder,
-            onTrigger(.start, delayed(.record("running")).cancellable(id: "R")),
+            onTrigger(.start, delayed(.record("running"), cancelled: cancelled)),
             noneOnly
         ))
 
@@ -256,6 +259,8 @@ private func makeStore(_ reducer: @escaping Reducer<[String], CombinedStep>) -> 
         store.send(.next)
 
         #expect(await waitUntil { store.state == ["running"] })
+        // `delayed` yields its action even when cancelled, so only the flag shows a cancellation
+        #expect(!cancelled.isSet)
     }
 
     @Test @MainActor func nextEffectWithoutIDCancelsEveryIDLessPartOfEarlierCombinedEffect() async {
@@ -294,15 +299,41 @@ private func makeStore(_ reducer: @escaping Reducer<[String], CombinedStep>) -> 
     }
 
     @Test @MainActor func neverEndingPartDoesNotHoldUpAnotherPart() async {
+        let started = CombinedFlag()
         let store = makeStore(ReducerUtilities.combine(
             recorder,
-            onTrigger(.start, neverEnding()),
-            onTrigger(.start, .send(.record("quick")))
+            onTrigger(.start, neverEnding(started).cancellable(id: "N")),
+            onTrigger(.start, .send(.record("quick"))),
+            onTrigger(.stop, Effect<CombinedStep>.cancel(id: "N"))
         ))
 
         store.send(.start)
 
+        #expect(await waitUntil { started.isSet })
         #expect(await waitUntil { store.state == ["quick"] })
+        // Stop the never-ending part so that it does not outlive the test
+        store.send(.stop)
+    }
+
+    @Test @MainActor func runningEffectKeepsStoreAliveUntilItsActionIsSent() async {
+        let reduced = CombinedFlag()
+        let base = ReducerUtilities.combine(
+            recorder,
+            onTrigger(.start, delayed(.record("late")))
+        )
+        let reducer: Reducer<[String], CombinedStep> = { state, action, dependencies in
+            if action == .record("late") { reduced.set() }
+            return base(&state, action, dependencies)
+        }
+        var store: Store<[String], CombinedStep>? = makeStore(reducer)
+        weak let weakStore = store
+
+        store?.send(.start)
+        // The caller drops its last reference while the effect is still running
+        store = nil
+
+        #expect(await waitUntil { reduced.isSet })
+        #expect(await waitUntil { weakStore == nil })
     }
 
     @Test @MainActor func nestedCombineDeliversEveryAction() async {

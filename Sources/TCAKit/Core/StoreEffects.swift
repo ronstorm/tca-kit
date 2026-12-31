@@ -75,6 +75,8 @@ extension Store {
     }
 
     /// Runs a unit in a producer task, and sends each action it yields from a delivery task.
+    /// The delivery task holds the store until the stream ends, so a running effect keeps the
+    /// store alive and its actions are still sent after the last outside reference is dropped.
     @MainActor
     private func launch(_ unit: Effect<Action>) -> TaskBox {
         let box = TaskBox()
@@ -85,7 +87,7 @@ extension Store {
             }
         }
 
-        box.task = Task { [weak self] in
+        box.task = Task {
             for await action in stream {
                 // Checked before each action, because the reducer may have cancelled this id while
                 // handling an earlier one. Only a cancellation by id drops the rest. An effect
@@ -95,15 +97,14 @@ extension Store {
 
                 // The delivery task is on the main actor, so nothing can cancel it between the
                 // check and the send.
-                self?.send(action)
+                send(action)
             }
 
-            guard let self = self else { return }
-            self.effectBoxes.removeAll { $0 === box }
+            effectBoxes.removeAll { $0 === box }
 
             // Cleanup when finished, only if the entry is still this effect
-            if let id = unit.cancellationId, self.inflightTasksByID[id] === box {
-                self.inflightTasksByID[id] = nil
+            if let id = unit.cancellationId, inflightTasksByID[id] === box {
+                inflightTasksByID[id] = nil
             }
         }
         return box

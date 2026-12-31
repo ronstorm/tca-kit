@@ -75,6 +75,8 @@ public final class Store<State, Action>: ObservableObject {
     /// its last action is sent, such an effect stays tracked under its id. An effect without a
     /// cancellation id still sends all its actions, even when it is cancelled by the next id-less
     /// effect. After `discardEffectsWithoutID()`, no further action of a discarded effect is sent.
+    /// A running effect keeps the store alive until it finishes or is cancelled, so its actions
+    /// are still sent after the caller drops its last reference to the store.
     ///
     /// - Parameter action: The action to send
     @MainActor
