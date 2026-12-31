@@ -24,10 +24,8 @@ private final class RecordingSubscriber<Value>: Subscriber, @unchecked Sendable 
     private let onValue: ((Value) -> Void)?
 
     init(
-        initialDemand: Subscribers.Demand = .unlimited,
-        returnedDemand: Subscribers.Demand = .none,
-        retainsSubscription: Bool = true,
-        onValue: ((Value) -> Void)? = nil
+        initialDemand: Subscribers.Demand = .unlimited, returnedDemand: Subscribers.Demand = .none,
+        retainsSubscription: Bool = true, onValue: ((Value) -> Void)? = nil
     ) {
         self.initialDemand = initialDemand
         self.returnedDemand = returnedDemand
@@ -35,52 +33,62 @@ private final class RecordingSubscriber<Value>: Subscriber, @unchecked Sendable 
         self.onValue = onValue
     }
 
-    var values: [Value] {
-        lock.lock()
-        defer { lock.unlock() }
-        return receivedValues
-    }
+    var values: [Value] { locked { receivedValues } }
 
-    var completions: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return completionCount
-    }
+    var completions: Int { locked { completionCount } }
 
     func receive(subscription: Subscription) {
-        lock.lock()
-        if retainsSubscription { self.subscription = subscription }
-        lock.unlock()
+        locked { if retainsSubscription { self.subscription = subscription } }
         subscription.request(initialDemand)
     }
 
     func receive(_ input: Value) -> Subscribers.Demand {
-        lock.lock()
-        receivedValues.append(input)
-        lock.unlock()
+        locked { receivedValues.append(input) }
         onValue?(input)
         return returnedDemand
     }
 
     func receive(completion: Subscribers.Completion<Never>) {
-        lock.lock()
-        completionCount += 1
-        lock.unlock()
+        locked { completionCount += 1 }
     }
 
     func request(_ demand: Subscribers.Demand) {
-        lock.lock()
-        let current = subscription
-        lock.unlock()
-        current?.request(demand)
+        locked { subscription }?.request(demand)
     }
 
     func cancel() {
-        lock.lock()
-        let current = subscription
-        lock.unlock()
-        current?.cancel()
+        locked { subscription }?.cancel()
     }
+
+    private func locked<T>(_ body: () -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return body()
+    }
+}
+
+/// The only strong holder of `store`. It hands its subscription to `onSubscription` once, then drops the
+/// callback, so it keeps no reference to the subscription that keeps it alive.
+private final class StoreHoldingSubscriber: Subscriber {
+    typealias Input = Int
+    typealias Failure = Never
+
+    private let store: Store<Int, ChangeCounterAction>
+    private var onSubscription: ((Subscription) -> Void)?
+    init(store: Store<Int, ChangeCounterAction>, onSubscription: @escaping (Subscription) -> Void) {
+        self.store = store
+        self.onSubscription = onSubscription
+    }
+
+    func receive(subscription: Subscription) {
+        onSubscription?(subscription)
+        onSubscription = nil
+        subscription.request(.unlimited)
+    }
+
+    func receive(_ input: Int) -> Subscribers.Demand { .none }
+
+    func receive(completion: Subscribers.Completion<Never>) {}
 }
 
 /// Actions of the counter store used by these tests
@@ -101,7 +109,6 @@ private func waitUntil(timeout: TimeInterval = 5, _ condition: () -> Bool) async
 }
 
 /// Sends an action synchronously from a callback that runs on the main actor.
-/// Subscriber callbacks run on the main actor, but their type is not main-actor isolated.
 private func sendFromCallback(_ store: Store<Int, ChangeCounterAction>, _ action: ChangeCounterAction) {
     if #available(macOS 14.0, iOS 17.0, tvOS 17.0, watchOS 10.0, *) {
         MainActor.assumeIsolated { store.send(action) }
@@ -110,13 +117,12 @@ private func sendFromCallback(_ store: Store<Int, ChangeCounterAction>, _ action
     }
 }
 
-/// Subscribes on a background thread, and returns once that subscribe has returned, or false at the deadline.
-/// The main actor is blocked meanwhile, so the subscribe must not need it.
-@MainActor
-private func subscribeOffMain(_ publisher: AnyPublisher<Int, Never>, _ subscriber: RecordingSubscriber<Int>) -> Bool {
+/// Runs `work` on a background thread, and returns true if it returns by the deadline.
+/// The main actor is blocked meanwhile, so `work` must not need it.
+private func runOffMain(_ work: @escaping () -> Void) -> Bool {
     let done = DispatchSemaphore(value: 0)
     DispatchQueue.global().async {
-        publisher.subscribe(subscriber)
+        work()
         done.signal()
     }
     return done.wait(timeout: .now() + 5) == .success
@@ -126,12 +132,9 @@ private func subscribeOffMain(_ publisher: AnyPublisher<Int, Never>, _ subscribe
 private func makeChangeCounterStore() -> Store<Int, ChangeCounterAction> {
     Store<Int, ChangeCounterAction>(
         initialState: 0,
-        reducer: { count, action, _ in
-            switch action {
-            case .increment:
-                count += 1
-                return .none
-            }
+        reducer: { count, _, _ in
+            count += 1
+            return .none
         },
         dependencies: Dependencies()
     )
@@ -229,7 +232,25 @@ private func makeChangeCounterStore() -> Store<Int, ChangeCounterAction> {
     }
 
     @Test @MainActor
-    func releasingStoreSendsRequestedValuesThenFinishes() async {
+    func releasingStoreWithDemandLeftSendsBufferedValuesThenFinishes() async {
+        var store: Store<Int, ChangeCounterAction>? = makeChangeCounterStore()
+        weak var weakStore = store
+        let publisher = store!.stateChangesPublisher
+        let subscriber = RecordingSubscriber<Int>(initialDemand: .max(2))
+        publisher.subscribe(subscriber)
+
+        // The change and the release happen in one turn, so the change is still buffered when the store goes.
+        store!.send(.increment)
+        store = nil
+
+        #expect(weakStore == nil)
+        #expect(await waitUntil { subscriber.completions == 1 })
+        #expect(subscriber.values == [0, 1])
+        withExtendedLifetime(publisher) {}
+    }
+
+    @Test @MainActor
+    func releasingStoreWithoutDemandFinishesAndDropsBufferedValues() async {
         var store: Store<Int, ChangeCounterAction>? = makeChangeCounterStore()
         weak var weakStore = store
         let publisher = store!.stateChangesPublisher
@@ -241,14 +262,33 @@ private func makeChangeCounterStore() -> Store<Int, ChangeCounterAction> {
         store!.send(.increment)
         store = nil
 
+        // No demand is left, so the subscriber gets .finished now, without the two buffered changes.
         #expect(weakStore == nil)
+        #expect(await waitUntil { subscriber.completions == 1 })
         #expect(subscriber.values == [0])
-        #expect(subscriber.completions == 0)
 
         subscriber.request(.max(2))
-        #expect(await waitUntil { subscriber.completions == 1 })
-        #expect(subscriber.values == [0, 1, 2])
+        await Task { @MainActor in }.value
+        #expect(subscriber.values == [0])
+        #expect(subscriber.completions == 1)
         withExtendedLifetime(publisher) {}
+    }
+
+    @Test @MainActor
+    func cancelReleasingTheLastStoreReferenceDoesNotDeadlock() async {
+        var store: Store<Int, ChangeCounterAction>? = makeChangeCounterStore()
+        weak var weakStore = store
+        let publisher = store!.stateChangesPublisher
+        // Only the subscriber holds the store, and only the subscription holds the subscriber.
+        var subscription: Subscription?
+        publisher.subscribe(StoreHoldingSubscriber(store: store!) { subscription = $0 })
+        store = nil
+        #expect(weakStore != nil)
+
+        // Cancelling releases the store inside cancel(). It runs off the main thread, so a deadlock
+        // fails the test at the deadline instead of hanging it.
+        #expect(runOffMain { subscription?.cancel() })
+        #expect(weakStore == nil)
     }
 
     @Test @MainActor
@@ -302,8 +342,9 @@ private func makeChangeCounterStore() -> Store<Int, ChangeCounterAction> {
     func subscriptionMadeOffMainSendsStateAtSubscribeThenEveryLaterChange() async {
         let store = makeChangeCounterStore()
         let subscriber = RecordingSubscriber<Int>()
+        let publisher = store.stateChangesPublisher
         // The subscribe returns before this turn sends anything, so the state at subscription is 0.
-        #expect(subscribeOffMain(store.stateChangesPublisher, subscriber))
+        #expect(runOffMain { publisher.subscribe(subscriber) })
 
         store.send(.increment)
         store.send(.increment)
@@ -311,20 +352,6 @@ private func makeChangeCounterStore() -> Store<Int, ChangeCounterAction> {
 
         #expect(await waitUntil { subscriber.values.count == 4 })
         #expect(subscriber.values == [0, 1, 2, 3])
-    }
-
-    @Test @MainActor
-    func subscriptionMadeOffMainFinishesWithInitialValueWhenStoreIsReleasedInSameTurn() async {
-        var store: Store<Int, ChangeCounterAction>? = makeChangeCounterStore()
-        weak var weakStore = store
-        let subscriber = RecordingSubscriber<Int>()
-        #expect(subscribeOffMain(store!.stateChangesPublisher, subscriber))
-
-        // The last reference goes in the same turn as the subscribe, so the subscriber must still get the state.
-        store = nil
-        #expect(weakStore == nil)
-        #expect(await waitUntil { subscriber.completions == 1 })
-        #expect(subscriber.values == [0])
     }
 
     @Test @MainActor

@@ -216,9 +216,9 @@ public extension Store {
     /// need not be `Equatable` and the publisher cannot tell. Use `removeDuplicates()` where a subscriber
     /// needs only actual changes.
     ///
-    /// The publisher finishes with `.finished` once the store is deallocated and every buffered value has
-    /// been sent. A subscriber that has stopped requesting therefore gets `.finished` only after it
-    /// requests the values still buffered. Subscribing after the store is gone sends only `.finished`.
+    /// Once the store is deallocated, the subscriber gets the buffered values it still has demand for, in
+    /// order, and then `.finished`. When its demand runs out first, it gets `.finished` at once and the
+    /// buffered values it did not request are dropped. Subscribing after the store is gone sends only `.finished`.
     /// Neither the publisher nor a subscription keeps the store alive. After the subscription is
     /// cancelled, nothing more is sent.
     ///

@@ -132,6 +132,10 @@ where S.Input == State, S.Failure == Never {
             return
         }
         isCancelled = true
+        // Taken out under the lock and released after it. Releasing the subscriber can release the store,
+        // whose deinit sends `.released` to the feed, which locks `lock` again.
+        let droppedSubscriber = subscriber
+        let droppedBuffer = buffer
         subscriber = nil
         buffer = []
         let subscription = feedCancellable
@@ -139,6 +143,7 @@ where S.Input == State, S.Failure == Never {
         lock.unlock()
 
         subscription?.cancel()
+        withExtendedLifetime((droppedSubscriber, droppedBuffer)) {}
     }
 
     /// Attaches to the feed. Called once, right after the subscriber has received the subscription.
@@ -204,9 +209,9 @@ where S.Input == State, S.Failure == Never {
         }
     }
 
-    /// Sends queued changes while there is demand. Once the store is gone and nothing is queued, it
-    /// sends `.finished`. Runs on the main actor, and returns when there is no demand or nothing is left
-    /// to send.
+    /// Sends queued changes while there is demand. Once the store is gone, it sends `.finished` as soon as
+    /// there is no demand left or nothing is queued, and drops whatever is still queued. Runs on the main
+    /// actor, and returns when there is no demand or nothing is left to send.
     private func drain() {
         while true {
             lock.lock()
@@ -226,8 +231,11 @@ where S.Input == State, S.Failure == Never {
                 lock.lock()
                 demand += more
                 lock.unlock()
-            } else if buffer.isEmpty, storeReleased {
+            } else if storeReleased {
+                // Taken out under the lock and released after it, as in cancel().
+                let droppedBuffer = buffer
                 subscriber = nil
+                buffer = []
                 let subscription = feedCancellable
                 feedCancellable = nil
                 isDrainScheduled = false
@@ -235,6 +243,7 @@ where S.Input == State, S.Failure == Never {
 
                 subscription?.cancel()
                 current.receive(completion: .finished)
+                withExtendedLifetime(droppedBuffer) {}
                 return
             } else {
                 isDrainScheduled = false
