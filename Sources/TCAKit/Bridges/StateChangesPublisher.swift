@@ -6,27 +6,31 @@
 import Foundation
 import Combine
 
+/// What a store reports to its state-change subscriptions: each state once it is stored, then its release
+enum StoreStateEvent<State> {
+    case state(State)
+    case released
+}
+
 /// A Combine publisher that sends a store's state at subscription, then every later state change
 ///
-/// It holds the store's `$state` publisher and release signal, not the store, so it does not keep the
-/// store alive. See `Store.stateChangesPublisher` for the rules that subscriptions follow.
+/// It holds the store's state feed, not the store, so it does not keep the store alive. See
+/// `Store.stateChangesPublisher` for the rules that subscriptions follow.
 @available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, *)
 struct StateChangesPublisher<State>: Publisher {
     typealias Output = State
     typealias Failure = Never
 
-    private let statePublisher: Published<State>.Publisher
-    private let releaseSignal: CurrentValueSubject<Bool, Never>
+    private let feed: CurrentValueSubject<StoreStateEvent<State>, Never>
 
-    init(statePublisher: Published<State>.Publisher, releaseSignal: CurrentValueSubject<Bool, Never>) {
-        self.statePublisher = statePublisher
-        self.releaseSignal = releaseSignal
+    init(feed: CurrentValueSubject<StoreStateEvent<State>, Never>) {
+        self.feed = feed
     }
 
     func receive<S>(subscriber: S) where S: Subscriber, Failure == S.Failure, Output == S.Input {
         let subscription = StateChangesSubscription(subscriber: subscriber)
         subscriber.receive(subscription: subscription)
-        subscription.attach(statePublisher: statePublisher, releaseSignal: releaseSignal)
+        subscription.attach(feed: feed)
     }
 }
 
@@ -41,10 +45,10 @@ private final class MainActorBox<Value>: @unchecked Sendable {
 
 /// A Combine subscription that sends the state changes of a store, in order, within its demand
 ///
-/// Each change is queued when `@Published` reports it in `willSet`, and sent later on the main actor,
-/// once the store's state holds it. Changes that arrive without demand stay queued. All mutable state is
-/// guarded by `lock`, and the subscriber is called without it, so the subscriber may request, cancel or
-/// send actions from its callbacks.
+/// The feed replays the store's state when this subscription attaches, and then reports each change once
+/// the store holds it. Changes are queued here and sent later on the main actor, so a subscriber may
+/// send actions from its callbacks. Changes that arrive without demand stay queued. All mutable state is
+/// guarded by `lock`, and the subscriber is called without it.
 @available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, *)
 private final class StateChangesSubscription<State, S: Subscriber>: Subscription, @unchecked Sendable
 where S.Input == State, S.Failure == Never {
@@ -59,8 +63,7 @@ where S.Input == State, S.Failure == Never {
     private var isCancelled = false
     /// True while a drain is scheduled or running, so that only one runs at a time.
     private var isDrainScheduled = false
-    private var stateCancellable: AnyCancellable?
-    private var releaseCancellable: AnyCancellable?
+    private var feedCancellable: AnyCancellable?
 
     init(subscriber: S) {
         self.subscriber = subscriber
@@ -90,64 +93,52 @@ where S.Input == State, S.Failure == Never {
         isCancelled = true
         subscriber = nil
         buffer = []
-        let stateSubscription = stateCancellable
-        let releaseSubscription = releaseCancellable
-        stateCancellable = nil
-        releaseCancellable = nil
+        let subscription = feedCancellable
+        feedCancellable = nil
         lock.unlock()
 
-        cancelSubscriptions(stateSubscription, releaseSubscription)
+        cancelSubscription(subscription)
     }
 
-    /// Subscribes to the store's state and release signal. Called once, right after the subscriber
-    /// has received the subscription. Subscribing on the main thread happens at once; from another
-    /// thread it happens on the main actor, which owns the store's state.
-    func attach(statePublisher: Published<State>.Publisher, releaseSignal: CurrentValueSubject<Bool, Never>) {
+    /// Subscribes to the store's feed. Called once, right after the subscriber has received the
+    /// subscription. Subscribing on the main thread happens at once; from another thread it happens on
+    /// the main actor, where the store's state is written.
+    func attach(feed: CurrentValueSubject<StoreStateEvent<State>, Never>) {
         if Thread.isMainThread {
-            attachOnMainActor(statePublisher: statePublisher, releaseSignal: releaseSignal)
+            attachOnMainActor(feed: feed)
         } else {
-            let source = MainActorBox((statePublisher, releaseSignal))
+            let source = MainActorBox(feed)
             Task { @MainActor [weak self] in
-                self?.attachOnMainActor(statePublisher: source.value.0, releaseSignal: source.value.1)
+                self?.attachOnMainActor(feed: source.value)
             }
         }
     }
 
-    private func attachOnMainActor(
-        statePublisher: Published<State>.Publisher,
-        releaseSignal: CurrentValueSubject<Bool, Never>
-    ) {
+    private func attachOnMainActor(feed: CurrentValueSubject<StoreStateEvent<State>, Never>) {
         lock.lock()
         let cancelled = isCancelled
         lock.unlock()
         guard !cancelled else { return }
 
-        // The release signal replays its current value, so a store that is already gone is noticed here
-        // and no state is sent for it.
-        let releaseSubscription = releaseSignal.sink { [weak self] released in
-            if released { self?.storeWasReleased() }
-        }
-
-        lock.lock()
-        let released = storeReleased
-        lock.unlock()
-
-        let stateSubscription: AnyCancellable? = released ? nil : statePublisher.sink { [weak self] state in
-            self?.stateChanged(state)
+        // The feed replays its current event at once: the state, or the release of a store that is gone.
+        let subscription = feed.sink { [weak self] event in
+            switch event {
+            case .state(let state): self?.stateChanged(state)
+            case .released: self?.storeWasReleased()
+            }
         }
 
         lock.lock()
         guard !isCancelled else {
             lock.unlock()
-            cancelSubscriptions(stateSubscription, releaseSubscription)
+            cancelSubscription(subscription)
             return
         }
-        stateCancellable = stateSubscription
-        releaseCancellable = releaseSubscription
+        feedCancellable = subscription
         lock.unlock()
     }
 
-    /// Queues a state change reported by `@Published` (in its `willSet`).
+    /// Queues a state change, reported by the feed once the store holds it.
     private func stateChanged(_ state: State) {
         lock.lock()
         guard !isCancelled else {
@@ -189,8 +180,9 @@ where S.Input == State, S.Failure == Never {
         }
     }
 
-    /// Sends queued changes while there is demand, then `.finished` once the store is gone and nothing
-    /// is queued. Runs on the main actor, and returns when there is no demand or nothing is left to send.
+    /// Sends queued changes while there is demand. Once the store is gone and nothing is queued, it
+    /// sends `.finished`. Runs on the main actor, and returns when there is no demand or nothing is left
+    /// to send.
     private func drain() {
         while true {
             lock.lock()
@@ -212,14 +204,12 @@ where S.Input == State, S.Failure == Never {
                 lock.unlock()
             } else if buffer.isEmpty, storeReleased {
                 subscriber = nil
-                let stateSubscription = stateCancellable
-                let releaseSubscription = releaseCancellable
-                stateCancellable = nil
-                releaseCancellable = nil
+                let subscription = feedCancellable
+                feedCancellable = nil
                 isDrainScheduled = false
                 lock.unlock()
 
-                cancelSubscriptions(stateSubscription, releaseSubscription)
+                cancelSubscription(subscription)
                 current.receive(completion: .finished)
                 return
             } else {
@@ -230,16 +220,14 @@ where S.Input == State, S.Failure == Never {
         }
     }
 
-    /// Cancels the store subscriptions on the main actor, where `@Published` is written.
-    private func cancelSubscriptions(_ first: AnyCancellable?, _ second: AnyCancellable?) {
-        let box = MainActorBox((first, second))
+    /// Cancels the feed subscription on the main actor, as the other store state is.
+    private func cancelSubscription(_ subscription: AnyCancellable?) {
+        let box = MainActorBox(subscription)
         if Thread.isMainThread {
-            box.value.0?.cancel()
-            box.value.1?.cancel()
+            box.value?.cancel()
         } else {
             Task { @MainActor in
-                box.value.0?.cancel()
-                box.value.1?.cancel()
+                box.value?.cancel()
             }
         }
     }

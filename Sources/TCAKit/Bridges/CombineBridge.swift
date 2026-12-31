@@ -36,7 +36,8 @@ import Combine
 /// ## Store to Publisher Bridge
 ///
 /// ```swift
-/// // Subscribe to every state change, starting with the current state
+/// // Receive the current state, then every later change. Equal states are sent too,
+/// // so removeDuplicates() keeps only the changes that alter the count.
 /// store.stateChangesPublisher
 ///     .map { $0.count }
 ///     .removeDuplicates()
@@ -203,26 +204,30 @@ public extension Store {
 
     /// Creates a Combine publisher that emits the current state, then every later state change
     ///
-    /// Subscribing sends the state at that moment first. Each later change is then sent once, in
-    /// order, and only after `state` holds the new value. So a subscriber may send actions from its
-    /// closures, and no change is lost. Changes that go beyond the subscriber's demand are kept in
-    /// order and sent when more is requested. The number of queued values is not limited.
+    /// The first value is the state at the time of subscription. Each later change is then sent once, in
+    /// order, after the store holds the new state. So the first value of a subscription made inside a
+    /// state change (for example in a `$state` sink) is the state before that change, and the change
+    /// follows. A subscriber may send actions from its closures, and no change is lost.
     ///
-    /// An action that leaves the state equal to what it was still sends a value, equal to the one before
-    /// it. State need not be `Equatable`, so the publisher cannot tell. Use `removeDuplicates()` where
-    /// a subscriber needs only actual changes.
+    /// Changes beyond the subscriber's demand are buffered, in order, and sent as more is requested. The
+    /// buffer is not limited, so a subscriber that never requests keeps every change until it cancels.
+    ///
+    /// Every action sends a value, even one that leaves the state equal to what it was, because State
+    /// need not be `Equatable` and the publisher cannot tell. Use `removeDuplicates()` where a subscriber
+    /// needs only actual changes.
+    ///
+    /// The publisher finishes with `.finished` once the store is deallocated and every buffered value has
+    /// been sent. A subscriber that has stopped requesting therefore gets `.finished` only after it
+    /// requests the values still buffered. Subscribing after the store is gone sends only `.finished`.
+    /// Neither the publisher nor a subscription keeps the store alive. After the subscription is
+    /// cancelled, nothing more is sent.
     ///
     /// Values are delivered on the main thread. Subscribing, requesting and cancelling may happen on any
     /// thread.
     ///
-    /// The publisher finishes with `.finished` once the store is deallocated. It sends the values the
-    /// subscriber still has demand for first. Subscribing after that sends only `.finished`. Neither the
-    /// publisher nor a subscription keeps the store alive. After the subscription is cancelled, nothing
-    /// more is sent.
-    ///
     /// - Returns: A publisher that emits the store's current state, then each later state change
     var stateChangesPublisher: AnyPublisher<State, Never> {
-        return StateChangesPublisher(statePublisher: $state, releaseSignal: releaseSignal)
+        return StateChangesPublisher(feed: stateFeed)
             .eraseToAnyPublisher()
     }
 }

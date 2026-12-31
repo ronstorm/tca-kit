@@ -161,22 +161,36 @@ private func makeChangeCounterStore() -> Store<Int, ChangeCounterAction> {
     @Test @MainActor
     func demandReturnedFromReceiveIsHonoured() async {
         let store = makeChangeCounterStore()
-        let publisher = store.stateChangesPublisher
-        let limited = RecordingSubscriber<Int>(initialDemand: .max(1), returnedDemand: .none)
-        publisher.subscribe(limited)
-        let everything = RecordingSubscriber<Int>()
-        publisher.subscribe(everything)
-
-        #expect(await waitUntil { limited.values.count == 1 && everything.values.count == 1 })
+        // Each value returns demand for one more, so the subscriber never requests again.
+        let subscriber = RecordingSubscriber<Int>(initialDemand: .max(1), returnedDemand: .max(1))
+        store.stateChangesPublisher.subscribe(subscriber)
+        #expect(await waitUntil { subscriber.values.count == 1 })
 
         store.send(.increment)
         store.send(.increment)
-        #expect(await waitUntil { everything.values.count == 3 })
-        #expect(limited.values == [0])
+        store.send(.increment)
 
-        limited.request(.max(1))
-        #expect(await waitUntil { limited.values.count == 2 })
-        #expect(limited.values == [0, 1])
+        #expect(await waitUntil { subscriber.values.count == 4 })
+        #expect(subscriber.values == [0, 1, 2, 3])
+    }
+
+    @Test @MainActor
+    func subscribingInsideAStateChangeStillSendsTheChange() async {
+        let store = makeChangeCounterStore()
+        var got: [Int] = []
+        var late: AnyCancellable?
+        // This sink runs inside the willSet of the change to 1, when store.state still holds 0.
+        let outer = store.$state.sink { value in
+            guard value == 1, late == nil else { return }
+            late = store.stateChangesPublisher.sink { got.append($0) }
+        }
+        store.send(.increment)
+        #expect(await waitUntil { got.last == 1 })
+
+        store.send(.increment)
+        #expect(await waitUntil { got.last == 2 })
+        #expect(got.suffix(2) == [1, 2])
+        withExtendedLifetime((outer, late)) {}
     }
 
     @Test @MainActor

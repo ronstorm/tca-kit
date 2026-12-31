@@ -18,7 +18,11 @@ import Combine
 @MainActor
 public final class Store<State, Action>: ObservableObject {
     /// The current state of the store
-    @Published public private(set) var state: State
+    ///
+    /// Each new value is also sent to `stateFeed` from this `didSet`, after it is stored.
+    @Published public private(set) var state: State {
+        didSet { stateFeed.send(.state(state)) }
+    }
 
     /// The reducer function that handles actions and updates state
     private let reducer: Reducer<State, Action>
@@ -37,10 +41,12 @@ public final class Store<State, Action>: ObservableObject {
     /// Deallocating the scoped store cancels it.
     private var parentObservation: AnyCancellable?
 
-    /// Holds `false` while the store is alive, and sends `true` from `deinit`. State-change
-    /// subscriptions use it to finish, since `@Published` does not complete when its object goes away.
-    /// It does not refer to the store, so subscribers that keep it do not keep the store alive.
-    let releaseSignal = CurrentValueSubject<Bool, Never>(false)
+    /// The state after each change, and the release of the store. It replays the current event to a
+    /// new subscriber. `state` sends each new value from its `didSet`, once it is stored, so a
+    /// subscription that starts during a `@Published` willSet still gets the change. `deinit` sends
+    /// `.released`, since `@Published` does not complete when its object goes away. It does not refer
+    /// to the store, so subscribers that keep it do not keep the store alive.
+    let stateFeed: CurrentValueSubject<StoreStateEvent<State>, Never>
 
     /// Creates a new store with initial state and a reducer
     ///
@@ -54,6 +60,7 @@ public final class Store<State, Action>: ObservableObject {
         dependencies: Dependencies
     ) {
         self.state = initialState
+        self.stateFeed = CurrentValueSubject(.state(initialState))
         self.reducer = reducer
         self.dependencies = dependencies
     }
@@ -213,7 +220,7 @@ public final class Store<State, Action>: ObservableObject {
     deinit {
         effectBoxes.forEach { $0.cancelAll() }
         inflightTasksByID.values.forEach { $0.cancelAll() }
-        releaseSignal.send(true)
+        stateFeed.send(.released)
     }
 }
 
