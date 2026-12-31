@@ -54,9 +54,11 @@ public extension Publisher where Failure == Never {
     ///
     /// The effect sends only the publisher's first value as an action; later values are ignored.
     /// If the publisher finishes before sending a value, the effect sends no action.
-    /// Cancelling the effect cancels the subscription, and the effect sends no action unless a value
-    /// has already arrived. A value sent while the subscription is being set up is still sent,
-    /// even if the effect was cancelled before or during that subscription.
+    /// If the effect's task is cancelled, the subscription is cancelled. The effect then ends at once
+    /// with no action if it is waiting for a value. A value sent while the subscription is being set up
+    /// is still returned, even if the task was cancelled before or during that subscription.
+    /// An effect cancelled by its id (`cancellable(id:)` with `Effect.cancel(id:)`) sends nothing,
+    /// because the store drops its action, even if a value has arrived.
     ///
     /// - Returns: A TCAKit effect that sends the publisher's first value as an action
     func eraseToEffect() -> Effect<Output> {
@@ -138,8 +140,9 @@ private final class SingleResume<Value>: @unchecked Sendable {
     }
 }
 
-/// Returns the first value of a publisher, or nil if it finishes, fails or is cancelled first.
+/// Returns the first value of a publisher, or nil if it finishes, fails or is cancelled while waiting.
 /// A value sent during the subscription is returned even if the task was cancelled before or during it.
+/// Dropping the action of an effect cancelled by its id is left to the store.
 @available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, *)
 private func firstValue<P: Publisher>(of publisher: P) async -> P.Output? {
     let box = SingleResume<P.Output>()
@@ -165,9 +168,11 @@ public extension Publisher where Failure: Error {
     /// The effect sends only the publisher's first value as an action; later values are ignored.
     /// If the publisher fails or finishes before sending a value, the error is discarded and the
     /// effect sends no action.
-    /// Cancelling the effect cancels the subscription, and the effect sends no action unless a value
-    /// has already arrived. A value sent while the subscription is being set up is still sent,
-    /// even if the effect was cancelled before or during that subscription.
+    /// If the effect's task is cancelled, the subscription is cancelled. The effect then ends at once
+    /// with no action if it is waiting for a value. A value sent while the subscription is being set up
+    /// is still returned, even if the task was cancelled before or during that subscription.
+    /// An effect cancelled by its id (`cancellable(id:)` with `Effect.cancel(id:)`) sends nothing,
+    /// because the store drops its action, even if a value has arrived.
     ///
     /// - Returns: A TCAKit effect that sends the publisher's first value as an action
     func eraseToEffect() -> Effect<Output> {
@@ -309,9 +314,11 @@ public extension Effect {
     ///
     /// The effect sends only the publisher's first value as an action; later values are ignored.
     /// If the publisher finishes before sending a value, the effect sends no action.
-    /// Cancelling the effect cancels the subscription, and the effect sends no action unless a value
-    /// has already arrived. A value sent while the subscription is being set up is still sent,
-    /// even if the effect was cancelled before or during that subscription.
+    /// If the effect's task is cancelled, the subscription is cancelled. The effect then ends at once
+    /// with no action if it is waiting for a value. A value sent while the subscription is being set up
+    /// is still returned, even if the task was cancelled before or during that subscription.
+    /// An effect cancelled by its id (`cancellable(id:)` with `Effect.cancel(id:)`) sends nothing,
+    /// because the store drops its action, even if a value has arrived.
     ///
     /// - Parameter publisher: The Combine publisher to convert
     /// - Returns: A TCAKit effect that sends the publisher's first value as an action
@@ -326,9 +333,11 @@ public extension Effect {
     /// The effect sends only the publisher's first value as an action; later values are ignored.
     /// If the publisher fails or finishes before sending a value, the error is discarded and the
     /// effect sends no action.
-    /// Cancelling the effect cancels the subscription, and the effect sends no action unless a value
-    /// has already arrived. A value sent while the subscription is being set up is still sent,
-    /// even if the effect was cancelled before or during that subscription.
+    /// If the effect's task is cancelled, the subscription is cancelled. The effect then ends at once
+    /// with no action if it is waiting for a value. A value sent while the subscription is being set up
+    /// is still returned, even if the task was cancelled before or during that subscription.
+    /// An effect cancelled by its id (`cancellable(id:)` with `Effect.cancel(id:)`) sends nothing,
+    /// because the store drops its action, even if a value has arrived.
     ///
     /// - Parameter publisher: The Combine publisher to convert
     /// - Returns: A TCAKit effect that sends the publisher's first value as an action
