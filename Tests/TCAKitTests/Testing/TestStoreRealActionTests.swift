@@ -261,6 +261,30 @@ private func waitUntilHeld<State, Action>(_ store: TestStore<State, Action>, cou
         #expect(failures.messages.isEmpty)
     }
 
+    @Test @MainActor func sendWhileReceiveIsWaitingIsPartOfTheStateBeforeTheAction() async {
+        let failures = RealFailureLog()
+        let gate = Gate()
+        let store = makeStore(failures: failures, reducer: recording { action in
+            if action == .start {
+                return Effect { await gate.wait(); return RealAction.extra }.cancellable(id: "work")
+            }
+            return .none
+        })
+
+        _ = await store.send(.start) { $0 = ["start"] }
+
+        // Runs while receive is waiting, so this send comes before the action arrives
+        Task { @MainActor in
+            _ = await store.send(.other) { $0.append("other") }
+            await gate.open()
+        }
+        _ = await store.receive(.extra) { $0.append("extra") }
+
+        #expect(store.state == ["start", "other", "extra"])
+        #expect(store.currentTranscript.steps.last?.previousState == ["start", "other"])
+        #expect(failures.messages.isEmpty)
+    }
+
     @Test @MainActor func receiveReturnsWhenTheActionArrivesWithoutBlockingTheMainActor() async {
         let failures = RealFailureLog()
         let gate = Gate()

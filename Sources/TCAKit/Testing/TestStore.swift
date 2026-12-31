@@ -254,10 +254,6 @@ public final class TestStore<State, Action> {
         line: UInt = #line,
         column: UInt = #column
     ) async -> TestStore<State, Action> {
-        // The state just before the action is where the expected state starts. Held actions are not
-        // applied on arrival, so the state does not change while waiting.
-        let previousState = await store.state
-
         // Take the oldest held action, or wait for the next one
         guard let arrived = await store.takeHeldAction(timeout: timeout) else {
             reportFailure(
@@ -266,6 +262,10 @@ public final class TestStore<State, Action> {
             )
             return self
         }
+
+        // The state just before the action is where the expected state starts. It is read after the
+        // wait, so it includes any `send` made while waiting.
+        let previousState = await store.state
 
         // Apply the arrived action once, then check it against the expected one
         store.send(arrived)
