@@ -36,8 +36,9 @@ extension Effect {
 /// and other asynchronous operations in a testable way.
 @available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, *)
 public struct Effect<Action> {
-    /// The underlying async operation that produces actions
-    private let operation: () async -> Action?
+    /// The underlying async operation that produces the actions, in the order they are sent.
+    /// An effect built from a single action or operation produces at most one element.
+    private let operation: () async -> [Action]
 
     // MARK: Cancellation metadata
 
@@ -60,17 +61,32 @@ public struct Effect<Action> {
     ///
     /// - Parameter operation: An async closure that returns an optional action
     public init(_ operation: @escaping () async -> Action?) {
-        self.operation = operation
+        self.operation = {
+            if let action = await operation() {
+                return [action]
+            }
+            return []
+        }
         self.cancellationId = nil
         self.cancelInFlight = false
         self.isCancellationRequest = false
         self.isNoneMarker = false
     }
 
-    /// Executes the effect and returns the resulting action
+    /// Executes the whole effect and returns its first action.
     ///
-    /// - Returns: The action produced by the effect, or nil if no action should be sent
+    /// For an effect built with `sequence(_:)`, only the first action is returned here, and
+    /// the others are not returned by any method. `Store.send` sends every action of the effect.
+    ///
+    /// - Returns: The first action produced by the effect, or nil if it produces none
     public func run() async -> Action? {
+        await operation().first
+    }
+
+    /// Executes the whole effect and returns every action it produces, in order.
+    ///
+    /// - Returns: All actions produced by the effect, in the order they should be sent
+    func runAll() async -> [Action] {
         await operation()
     }
 }
@@ -82,7 +98,7 @@ extension Effect {
     /// Creates an effect that sends no action (useful for fire-and-forget operations)
     public static var none: Effect {
         Effect(
-            operation: { nil },
+            operation: { [] },
             cancellationId: nil,
             cancelInFlight: false,
             isCancellationRequest: false,
@@ -98,18 +114,24 @@ extension Effect {
         Effect { action }
     }
 
-    /// Creates an effect that sends only the first action of the array.
+    /// Creates an effect that sends every action of the array, one after another, in array order.
     ///
-    /// Despite the name, the remaining actions are ignored and never sent.
-    /// If the array is empty, no action is sent.
+    /// The store sends each action through the reducer before the next one is sent. If the
+    /// effect is cancelled by its cancellation id (see `cancellable(id:cancelInFlight:)`), the
+    /// actions not yet sent are dropped. An effect without an id keeps sending all its actions
+    /// even when the next effect without an id replaces it. If the array is empty, no action
+    /// is sent. `run()` returns only the first action.
     ///
-    /// - Parameter actions: The actions; only the first one is sent
-    /// - Returns: An effect that sends `actions.first`, or nothing if empty
+    /// - Parameter actions: The actions to send, in order
+    /// - Returns: An effect that sends each action of the array, or nothing if the array is empty
     public static func sequence(_ actions: [Action]) -> Effect {
-        Effect {
-            // Only the first action is sent; the rest are dropped.
-            actions.first
-        }
+        Effect(
+            operation: { actions },
+            cancellationId: nil,
+            cancelInFlight: false,
+            isCancellationRequest: false,
+            isNoneMarker: false
+        )
     }
 
     /// Creates an effect that runs a throwing async operation and maps the result to an action
@@ -173,11 +195,7 @@ extension Effect {
     ///   - cancelInFlight: Whether to cancel an in-flight effect with the same id.
     /// - Returns: A new effect carrying the cancellation metadata.
     public func cancellable(id: AnyHashable, cancelInFlight: Bool = false) -> Effect {
-        var effect = self
-        // Rebuild effect to preserve operation but attach metadata
-        effect = Effect(effect.operation)
-        effect = effect.attachCancellation(id: id, cancelInFlight: cancelInFlight)
-        return effect
+        attachCancellation(id: id, cancelInFlight: cancelInFlight)
     }
 
     /// Creates an effect that represents a cancellation request for an in-flight effect with the given identifier.
@@ -197,7 +215,7 @@ extension Effect {
     /// Internal initializer for attaching cancellation metadata.
     /// Not public API; used by the Store.
     init(
-        operation: @escaping () async -> Action?,
+        operation: @escaping () async -> [Action],
         cancellationId: AnyHashable?,
         cancelInFlight: Bool,
         isCancellationRequest: Bool,

@@ -56,7 +56,7 @@ public final class Store<State, Action>: ObservableObject {
     /// - A `.none` effect starts nothing and leaves every running effect alone.
     /// - Any other effect without a cancellation id shares a single slot: it cancels the
     ///   previous effect that has no cancellation id before it starts. That asks the previous
-    ///   operation to stop; if it produces an action anyway, the action is still sent.
+    ///   operation to stop; if it produces actions anyway, they are still sent.
     /// - An effect with a cancellation id is tracked under that id, independently of
     ///   the id-less slot and of other ids. If `cancelInFlight` is true, any in-flight
     ///   effect with the same id is cancelled before the new one starts; otherwise the
@@ -64,8 +64,13 @@ public final class Store<State, Action>: ObservableObject {
     /// - A cancellation request effect cancels the in-flight effect with its id and
     ///   starts nothing new.
     ///
-    /// If an effect produces an action, that action is sent back to the store, unless the
-    /// effect has a cancellation id and was cancelled.
+    /// An effect can produce several actions (see `Effect.sequence(_:)`). They are sent back to
+    /// the store one at a time, in order, each going through the reducer before the next is sent.
+    /// If the effect has a cancellation id and is cancelled, whether by the store or by the reducer
+    /// handling one of its earlier actions, the actions not yet sent are dropped. Until its last
+    /// action is sent, such an effect stays tracked under its id. An effect without a cancellation
+    /// id still sends all its actions, even when it is cancelled by the next id-less effect.
+    /// After `discardEffectsWithoutID()`, no further action of a discarded effect is sent.
     ///
     /// - Parameter action: The action to send
     @MainActor
@@ -102,19 +107,21 @@ public final class Store<State, Action>: ObservableObject {
         let task = Task { [weak self] in
             guard let self = self else { return }
 
-            let nextAction = await effect.run()
+            let actions = await effect.runAll()
+
+            for action in actions {
+                // Checked before each action, because the reducer may have cancelled this id while
+                // handling an earlier one. Only a cancellation by id drops the rest. An effect
+                // without an id is also cancelled by the next one, and its actions must still arrive.
+                let cancelledByID = effect.cancellationId != nil && Task.isCancelled
+                if cancelledByID || box.isDiscarded { break }
+
+                // The task is on the main actor here, so nothing can cancel it between the
+                // check and the send.
+                self.send(action)
+            }
 
             self.effectBoxes.removeAll { $0 === box }
-
-            // Only a cancellation by id drops the action. An effect without an id is also
-            // cancelled by the next one, and actions sent back to back must all arrive.
-            let cancelledByID = effect.cancellationId != nil && Task.isCancelled
-
-            // The task is on the main actor here, so nothing can cancel it between the
-            // check and the send.
-            if let nextAction = nextAction, !cancelledByID, !box.isDiscarded {
-                self.send(nextAction)
-            }
 
             // Cleanup when finished, only if the entry is still this task
             if let id = effect.cancellationId, let mine = box.task,
@@ -143,10 +150,10 @@ public final class Store<State, Action>: ObservableObject {
 
     /// Creates a scoped store that only sees a portion of the parent state and actions
     ///
-    /// This variant has no way to map parent actions back to local actions, so the
-    /// output action of the parent effect is dropped: the effect still runs, but
-    /// nothing is fed back into the scoped store. Cancellation metadata is also not
-    /// carried over. Use `scope(state:action:toLocalAction:)` to localize effect output.
+    /// This variant has no way to map parent actions back to local actions, so every
+    /// action of the parent effect is dropped: the whole effect still runs, but nothing
+    /// is fed back into the scoped store. Cancellation metadata is also not carried over.
+    /// Use `scope(state:action:toLocalAction:)` to localize effect output.
     ///
     /// - Parameters:
     ///   - toLocalState: A function that extracts local state from parent state
@@ -171,8 +178,8 @@ public final class Store<State, Action>: ObservableObject {
 
                 // Transform the effect to work with local actions
                 return Effect<LocalAction> {
-                    // Without an extractor, we drop parent actions
-                    _ = await effect.run()
+                    // Without an extractor, we drop every parent action; the whole effect still runs
+                    _ = await effect.runAll()
                     return nil
                 }
             },
@@ -195,9 +202,9 @@ public final class Store<State, Action>: ObservableObject {
 
     /// Creates a scoped store that maps parent effects back into local actions using an extractor
     ///
-    /// The parent effect's output is passed through `toLocalAction`; if it returns nil
-    /// the output is dropped. The effect's cancellation id, `cancelInFlight` flag and
-    /// cancellation-request status are preserved.
+    /// Each action of the parent effect is passed through `toLocalAction` in order; if it
+    /// returns nil, only that action is dropped and the others are still sent. The effect's
+    /// cancellation id, `cancelInFlight` flag and cancellation-request status are preserved.
     ///
     /// - Parameters:
     ///   - toLocalState: Extracts local state from parent state
@@ -224,10 +231,9 @@ public final class Store<State, Action>: ObservableObject {
                 // Map parent effect's output back to a local action while preserving cancellation metadata
                 return Effect<LocalAction>(
                     operation: {
-                        if let nextParent = await parentEffect.run(), let nextLocal = toLocalAction(nextParent) {
-                            return nextLocal
-                        }
-                        return nil
+                        // Map each parent action in order; a nil mapping drops only that action
+                        let nextParents = await parentEffect.runAll()
+                        return nextParents.compactMap(toLocalAction)
                     },
                     cancellationId: parentEffect.cancellationId,
                     cancelInFlight: parentEffect.cancelInFlight,
