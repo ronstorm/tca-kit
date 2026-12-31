@@ -188,15 +188,15 @@ public final class Store<State, Action>: ObservableObject {
     /// The subscription is stored on `localStore`, so deallocating it ends the observation. It holds
     /// both stores weakly, and nothing waits on this store's state once the observation ends.
     /// `@Published` delivers the new value in `willSet`, while `state` still holds the old one, and
-    /// possibly during a `send` on `localStore`. So the change is applied in a main-actor task that
-    /// reads this store's current state when it runs. Each such task copies the newest state, so a
-    /// task never writes an older state than one already applied.
+    /// possibly during a `send` on `localStore`. So each delivery, including the initial one made
+    /// when the subscription starts (which can be inside a change of this store's state), schedules
+    /// a main-actor task that reads this store's current state when it runs. Each such task copies
+    /// the newest state, so a task never writes an older state than one already applied.
     private func observeState<LocalState, LocalAction>(
         of localStore: Store<LocalState, LocalAction>,
         toLocalState: @escaping (State) -> LocalState
     ) {
         localStore.parentObservation = $state
-            .dropFirst()
             .sink { [weak self, weak localStore] _ in
                 Task { @MainActor [weak self, weak localStore] in
                     guard let self, let localStore else { return }

@@ -1,6 +1,7 @@
 //  StoreScopeLifetimeTests.swift
 //  tca-kit
 
+import Combine
 import Foundation
 import Testing
 @testable import TCAKit
@@ -140,6 +141,23 @@ import Testing
         child.send(.run)
         #expect(await waitUntil { child.state == 2 })
         #expect(parent.state == 2)
+    }
+
+    /// `@Published` sends in `willSet`, so a scope made by a synchronous subscriber sees the old
+    /// parent state. The scoped store must still catch up to the change once it has been sent.
+    @Test(arguments: Variant.allCases) @MainActor
+    func scopeCreatedInsideParentStateSinkCatchesUpWithChange(_ variant: Variant) async {
+        let parent = makeParent()
+        var child: Store<Int, ChildAction>?
+        let coordinator = parent.$state.sink { value in
+            if value == 1 { child = variant.makeChild(of: parent) }
+        }
+
+        parent.send(.increment)
+        #expect(parent.state == 1)
+        #expect(await waitUntil { child?.state == 1 })
+        #expect(child?.state == 1)
+        withExtendedLifetime(coordinator) {}
     }
 
     // MARK: - Helpers
