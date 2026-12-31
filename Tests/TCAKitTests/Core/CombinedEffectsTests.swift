@@ -1,0 +1,335 @@
+//  CombinedEffectsTests.swift
+//  tca-kit
+
+import Foundation
+import Testing
+@testable import TCAKit
+
+/// A flag that an operation sets from a background task, and a test waits on.
+final class CombinedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+
+    var isSet: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func set() {
+        lock.lock()
+        value = true
+        lock.unlock()
+    }
+}
+
+enum CombinedStep: Equatable {
+    case start
+    case next
+    case stop
+    case record(String)
+}
+
+/// Polls `condition` until it holds or the deadline passes.
+@MainActor
+private func waitUntil(timeout: Double = 5, _ condition: @MainActor () -> Bool) async -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+        if condition() { return true }
+        try? await Task.sleep(nanoseconds: 2_000_000)
+    }
+    return condition()
+}
+
+/// Appends the name of every `.record` action to the state.
+private let recorder: Reducer<[String], CombinedStep> = { state, action, _ in
+    if case .record(let name) = action {
+        state.append(name)
+    }
+    return .none
+}
+
+/// Returns `effect` when the store receives `trigger`, and `.none` otherwise.
+private func onTrigger(_ trigger: CombinedStep, _ effect: Effect<CombinedStep>) -> Reducer<[String], CombinedStep> {
+    return { _, action, _ in
+        action == trigger ? effect : .none
+    }
+}
+
+/// Waits a while, then yields `action`. Sets `cancelled` if the wait is cut short by cancellation.
+private func delayed(_ action: CombinedStep, cancelled: CombinedFlag? = nil) -> Effect<CombinedStep> {
+    return Effect<CombinedStep> {
+        do {
+            try await Task.sleep(nanoseconds: 300_000_000)
+        } catch {
+            cancelled?.set()
+        }
+        return action
+    }
+}
+
+/// Waits until it is cancelled, sets `flag`, then yields `action` anyway.
+private func untilCancelled(_ action: CombinedStep, _ flag: CombinedFlag) -> Effect<CombinedStep> {
+    return Effect<CombinedStep> {
+        while !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 2_000_000)
+        }
+        flag.set()
+        return action
+    }
+}
+
+/// Runs until its store is gone, without ever producing an action.
+private func neverEnding() -> Effect<CombinedStep> {
+    return Effect<CombinedStep> {
+        while !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 2_000_000)
+        }
+        return nil
+    }
+}
+
+/// Sets `flag` when run, and produces no action.
+private func sideEffect(_ flag: CombinedFlag) -> Effect<CombinedStep> {
+    return Effect<CombinedStep> {
+        flag.set()
+        return nil
+    }
+}
+
+@MainActor
+private func makeStore(_ reducer: @escaping Reducer<[String], CombinedStep>) -> Store<[String], CombinedStep> {
+    return Store(initialState: [], reducer: reducer, dependencies: Dependencies())
+}
+
+@Suite struct CombinedEffectsTests {
+    @Test @MainActor func effectsWithoutIDFromAllReducersAreDelivered() async {
+        let cancelled = CombinedFlag()
+        let store = makeStore(ReducerUtilities.combine(
+            recorder,
+            onTrigger(.start, delayed(.record("first"), cancelled: cancelled)),
+            onTrigger(.start, delayed(.record("second"), cancelled: cancelled))
+        ))
+
+        store.send(.start)
+
+        #expect(await waitUntil { store.state.count == 2 })
+        #expect(store.state.sorted() == ["first", "second"])
+        // Neither effect was cancelled by the other for taking the id-less slot
+        #expect(!cancelled.isSet)
+    }
+
+    @Test @MainActor func cancellingOneIDStopsOnlyThatEffect() async {
+        let cancelledA = CombinedFlag()
+        let store = makeStore(ReducerUtilities.combine(
+            recorder,
+            onTrigger(.start, delayed(.record("a"), cancelled: cancelledA).cancellable(id: "A")),
+            onTrigger(.start, delayed(.record("b")).cancellable(id: "B")),
+            onTrigger(.stop, Effect<CombinedStep>.cancel(id: "A"))
+        ))
+
+        store.send(.start)
+        store.send(.stop)
+
+        #expect(await waitUntil { cancelledA.isSet })
+        #expect(await waitUntil { store.state == ["b"] })
+        #expect(store.state == ["b"])
+    }
+
+    @Test @MainActor func cancellationRequestFromOneReducerStopsRunningEffectOfAnother() async {
+        let cancelled = CombinedFlag()
+        let store = makeStore(ReducerUtilities.combine(
+            recorder,
+            onTrigger(.start, delayed(.record("x"), cancelled: cancelled).cancellable(id: "X")),
+            onTrigger(.start, Effect<CombinedStep>.cancel(id: "X"))
+        ))
+
+        store.send(.start)
+
+        #expect(await waitUntil { cancelled.isSet })
+        #expect(store.state.isEmpty)
+    }
+
+    @Test @MainActor func cancelInFlightOfCombinedEffectCancelsEarlierEffectWithSameID() async {
+        let oldCancelled = CombinedFlag()
+        let replacement = ReducerUtilities.combine(
+            onTrigger(.next, .send(.record("new1"))),
+            onTrigger(.next, .send(.record("new2")))
+        )
+        let replaceWithCancelInFlight: Reducer<[String], CombinedStep> = { state, action, dependencies in
+            guard action == .next else { return .none }
+            return replacement(&state, action, dependencies).cancellable(id: "S", cancelInFlight: true)
+        }
+        let store = makeStore(ReducerUtilities.combine(
+            recorder,
+            onTrigger(.start, delayed(.record("old"), cancelled: oldCancelled).cancellable(id: "S")),
+            replaceWithCancelInFlight
+        ))
+
+        store.send(.start)
+        store.send(.next)
+
+        #expect(await waitUntil { oldCancelled.isSet })
+        #expect(await waitUntil { store.state.count == 2 })
+        #expect(store.state.sorted() == ["new1", "new2"])
+    }
+
+    @Test @MainActor func scopedStoreRunsCombinedEffectAndCancelsOneByID() async {
+        let cancelledA = CombinedFlag()
+        let parent = makeStore(ReducerUtilities.combine(
+            recorder,
+            onTrigger(.start, delayed(.record("a"), cancelled: cancelledA).cancellable(id: "A")),
+            onTrigger(.start, delayed(.record("b")).cancellable(id: "B")),
+            onTrigger(.stop, Effect<CombinedStep>.cancel(id: "A"))
+        ))
+        let local = parent.scope(
+            state: { (state: [String]) -> [String] in state },
+            action: { (action: CombinedStep) -> CombinedStep in action },
+            toLocalAction: { (action: CombinedStep) -> CombinedStep? in action }
+        )
+
+        local.send(.start)
+        local.send(.stop)
+
+        #expect(await waitUntil { cancelledA.isSet })
+        #expect(await waitUntil { local.state == ["b"] })
+        #expect(local.state == ["b"])
+    }
+
+    @Test @MainActor func scopedStoreWithoutExtractorRunsEveryEffect() async {
+        let ranFirst = CombinedFlag()
+        let ranSecond = CombinedFlag()
+        let parent = makeStore(ReducerUtilities.combine(
+            recorder,
+            onTrigger(.start, sideEffect(ranFirst)),
+            onTrigger(.start, sideEffect(ranSecond))
+        ))
+        let local = parent.scope(
+            state: { (state: [String]) -> [String] in state },
+            action: { (action: CombinedStep) -> CombinedStep in action }
+        )
+
+        local.send(.start)
+
+        #expect(await waitUntil { ranFirst.isSet && ranSecond.isSet })
+    }
+
+    @Test @MainActor func cancellableCombinedEffectStopsEveryPartOnCancel() async {
+        let cancelledOne = CombinedFlag()
+        let cancelledTwo = CombinedFlag()
+        let group = ReducerUtilities.combine(
+            onTrigger(.start, delayed(.record("x"), cancelled: cancelledOne)),
+            onTrigger(.start, delayed(.record("y"), cancelled: cancelledTwo))
+        )
+        let grouped: Reducer<[String], CombinedStep> = { state, action, dependencies in
+            guard action == .start else { return .none }
+            return group(&state, action, dependencies).cancellable(id: "G")
+        }
+        let store = makeStore(ReducerUtilities.combine(
+            recorder,
+            grouped,
+            onTrigger(.stop, Effect<CombinedStep>.cancel(id: "G"))
+        ))
+
+        store.send(.start)
+        store.send(.stop)
+
+        #expect(await waitUntil { cancelledOne.isSet && cancelledTwo.isSet })
+        #expect(store.state.isEmpty)
+    }
+
+    @Test @MainActor func combiningOnlyNoneEffectsIsNoneAndLeavesRunningEffectAlone() async {
+        let noneOnly = ReducerUtilities.combine(
+            onTrigger(.next, .none),
+            onTrigger(.next, .none)
+        )
+        var scratch: [String] = []
+        #expect(noneOnly(&scratch, .next, Dependencies()).isNone)
+
+        let store = makeStore(ReducerUtilities.combine(
+            recorder,
+            onTrigger(.start, delayed(.record("running")).cancellable(id: "R")),
+            noneOnly
+        ))
+
+        store.send(.start)
+        store.send(.next)
+
+        #expect(await waitUntil { store.state == ["running"] })
+    }
+
+    @Test @MainActor func nextEffectWithoutIDCancelsEveryIDLessPartOfEarlierCombinedEffect() async {
+        let oneCancelled = CombinedFlag()
+        let twoCancelled = CombinedFlag()
+        let earlier = ReducerUtilities.combine(
+            onTrigger(.start, untilCancelled(.record("one"), oneCancelled)),
+            onTrigger(.start, untilCancelled(.record("two"), twoCancelled))
+        )
+        let store = makeStore(ReducerUtilities.combine(
+            recorder,
+            earlier,
+            onTrigger(.next, .send(.record("next")))
+        ))
+
+        store.send(.start)
+        store.send(.next)
+
+        #expect(await waitUntil { oneCancelled.isSet && twoCancelled.isSet })
+        // Cancelling only asks the earlier parts to stop, so their actions still arrive
+        #expect(await waitUntil { store.state.count == 3 })
+        #expect(store.state.sorted() == ["next", "one", "two"])
+    }
+
+    @Test @MainActor func sequenceInsideCombinedEffectDeliversAllActionsInOrder() async {
+        let store = makeStore(ReducerUtilities.combine(
+            recorder,
+            onTrigger(.start, .sequence([.record("s1"), .record("s2"), .record("s3")])),
+            onTrigger(.start, delayed(.record("other")))
+        ))
+
+        store.send(.start)
+
+        #expect(await waitUntil { store.state.count == 4 })
+        #expect(store.state.filter { $0.hasPrefix("s") } == ["s1", "s2", "s3"])
+    }
+
+    @Test @MainActor func neverEndingPartDoesNotHoldUpAnotherPart() async {
+        let store = makeStore(ReducerUtilities.combine(
+            recorder,
+            onTrigger(.start, neverEnding()),
+            onTrigger(.start, .send(.record("quick")))
+        ))
+
+        store.send(.start)
+
+        #expect(await waitUntil { store.state == ["quick"] })
+    }
+
+    @Test @MainActor func nestedCombineDeliversEveryAction() async {
+        let inner = ReducerUtilities.combine(
+            onTrigger(.start, .send(.record("n1"))),
+            onTrigger(.start, .send(.record("n2")))
+        )
+        let store = makeStore(ReducerUtilities.combine(
+            recorder,
+            inner,
+            onTrigger(.start, delayed(.record("n3")))
+        ))
+
+        store.send(.start)
+
+        #expect(await waitUntil { store.state.count == 3 })
+        #expect(store.state.sorted() == ["n1", "n2", "n3"])
+    }
+
+    @Test @MainActor func runReturnsFirstActionOfFirstPartThatProducesOne() async {
+        var scratch: [String] = []
+        let effect = ReducerUtilities.combine(
+            onTrigger(.start, .none),
+            onTrigger(.start, .send(.record("first"))),
+            onTrigger(.start, .send(.record("second")))
+        )(&scratch, .start, Dependencies())
+
+        #expect(await effect.run() == CombinedStep.record("first"))
+    }
+}

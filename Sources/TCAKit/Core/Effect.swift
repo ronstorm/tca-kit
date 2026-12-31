@@ -36,9 +36,13 @@ extension Effect {
 /// and other asynchronous operations in a testable way.
 @available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, *)
 public struct Effect<Action> {
-    /// The underlying async operation that produces the actions, in the order they are sent.
-    /// An effect built from a single action or operation produces at most one element.
-    private let operation: () async -> [Action]
+    /// Runs the operation of a single effect and passes each action it produces, in order,
+    /// to the closure it is given. A combined effect has no operation of its own.
+    private let operation: (@escaping (Action) -> Void) async -> Void
+
+    /// The effects a combined effect runs concurrently, in the order they were combined.
+    /// Empty for a single effect.
+    let parts: [Effect<Action>]
 
     // MARK: Cancellation metadata
 
@@ -61,33 +65,138 @@ public struct Effect<Action> {
     ///
     /// - Parameter operation: An async closure that returns an optional action
     public init(_ operation: @escaping () async -> Action?) {
-        self.operation = {
+        self.operation = { emit in
             if let action = await operation() {
-                return [action]
+                emit(action)
             }
-            return []
         }
+        self.parts = []
         self.cancellationId = nil
         self.cancelInFlight = false
         self.isCancellationRequest = false
         self.isNoneMarker = false
     }
 
-    /// Executes the whole effect and returns its first action.
+    /// Executes the whole effect and returns one action, or nil if it produces none.
     ///
-    /// For an effect built with `sequence(_:)`, only the first action is returned here, and
-    /// the others are not returned by any method. `Store.send` sends every action of the effect.
+    /// For an effect built with `sequence(_:)`, the first action is returned. For a combined
+    /// effect (see `ReducerUtilities.combine`), every part runs until it finishes, and the
+    /// result is the first action of the first part, in the order they were combined, that
+    /// produces an action. The other actions are not returned by any method.
+    /// `Store.send` sends every action of the effect.
     ///
-    /// - Returns: The first action produced by the effect, or nil if it produces none
+    /// - Returns: The action described above, or nil if no part produces one
     public func run() async -> Action? {
-        await operation().first
+        await collectAll().first
     }
 
-    /// Executes the whole effect and returns every action it produces, in order.
-    ///
-    /// - Returns: All actions produced by the effect, in the order they should be sent
-    func runAll() async -> [Action] {
-        await operation()
+    // MARK: - Internal helpers (for Store integration)
+
+    /// Executes the whole effect and returns every action it produces. A combined effect's
+    /// parts run concurrently, and their actions are returned grouped by part, in order.
+    func collectAll() async -> [Action] {
+        if !parts.isEmpty {
+            var results = [[Action]](repeating: [], count: parts.count)
+            await withTaskGroup(of: (Int, [Action]).self) { group in
+                for (index, part) in parts.enumerated() {
+                    group.addTask {
+                        let actions = await part.collectAll()
+                        return (index, actions)
+                    }
+                }
+                for await (index, actions) in group {
+                    results[index] = actions
+                }
+            }
+            return results.flatMap { $0 }
+        }
+        var collected: [Action] = []
+        await operation { collected.append($0) }
+        return collected
+    }
+
+    /// Runs the whole effect, passing each action to `emit` as soon as it is produced.
+    /// The parts of a combined effect run concurrently; each part's actions arrive in order.
+    func deliver(_ emit: @escaping (Action) -> Void) async {
+        if parts.isEmpty {
+            await operation(emit)
+            return
+        }
+        await withTaskGroup(of: Void.self) { group in
+            for part in parts {
+                group.addTask {
+                    await part.deliver(emit)
+                }
+            }
+        }
+    }
+
+    /// Creates a copy of this effect whose actions go through `transform`, dropping those mapped to nil.
+    /// The structure and the cancellation metadata of the effect are kept.
+    func mapActions<LocalAction>(_ transform: @escaping (Action) -> LocalAction?) -> Effect<LocalAction> {
+        if !parts.isEmpty {
+            return Effect<LocalAction>(
+                operation: { _ in },
+                parts: parts.map { $0.mapActions(transform) },
+                cancellationId: cancellationId,
+                cancelInFlight: cancelInFlight,
+                isCancellationRequest: isCancellationRequest,
+                isNoneMarker: false
+            )
+        }
+        return Effect<LocalAction>(
+            operation: { emit in
+                await self.operation { action in
+                    if let local = transform(action) {
+                        emit(local)
+                    }
+                }
+            },
+            parts: [],
+            cancellationId: cancellationId,
+            cancelInFlight: cancelInFlight,
+            isCancellationRequest: isCancellationRequest,
+            isNoneMarker: isNoneMarker
+        )
+    }
+
+    /// The units the Store starts or applies, in order. Effects without an id that come from
+    /// one combined effect are merged into one unit, so they take the single id-less slot together.
+    /// A combined effect with an id is one unit. `.none` gives no units.
+    func storeUnits() -> [Effect<Action>] {
+        if isNone { return [] }
+        if parts.isEmpty || cancellationId != nil { return [self] }
+
+        var units: [Effect<Action>] = []
+        var slotIndex: Int?
+        var slotParts: [Effect<Action>] = []
+        for part in parts {
+            for unit in part.storeUnits() {
+                if unit.cancellationId == nil {
+                    if slotIndex == nil {
+                        slotIndex = units.count
+                        units.append(Effect.none)
+                    }
+                    slotParts.append(unit)
+                } else {
+                    units.append(unit)
+                }
+            }
+        }
+        if let index = slotIndex {
+            units[index] = Effect(operation: { _ in }, parts: slotParts)
+        }
+        return units
+    }
+
+    /// Combines effects into one. `.none` effects are left out. With no effects left the result is
+    /// `.none`, and with exactly one it is that effect itself.
+    static func combined(_ effects: [Effect<Action>]) -> Effect<Action> {
+        let live = effects.filter { !$0.isNone }
+        if live.count < 2 {
+            return live.first ?? Effect.none
+        }
+        return Effect(operation: { _ in }, parts: live)
     }
 }
 
@@ -98,7 +207,8 @@ extension Effect {
     /// Creates an effect that sends no action (useful for fire-and-forget operations)
     public static var none: Effect {
         Effect(
-            operation: { [] },
+            operation: { _ in },
+            parts: [],
             cancellationId: nil,
             cancelInFlight: false,
             isCancellationRequest: false,
@@ -126,7 +236,12 @@ extension Effect {
     /// - Returns: An effect that sends each action of the array, or nothing if the array is empty
     public static func sequence(_ actions: [Action]) -> Effect {
         Effect(
-            operation: { actions },
+            operation: { emit in
+                for action in actions {
+                    emit(action)
+                }
+            },
+            parts: [],
             cancellationId: nil,
             cancelInFlight: false,
             isCancellationRequest: false,
@@ -180,6 +295,10 @@ extension Effect {
     /// If `cancelInFlight` is true, the store will cancel any in-flight effect with the same id
     /// before starting this one.
     ///
+    /// For a combined effect, the id and `cancelInFlight` apply to all of it as one unit: every
+    /// part gets this id in place of its own, and the parts do not cancel or untrack each other.
+    /// Cancelling the id stops all of them. A cancellation request inside it becomes a plain effect.
+    ///
     /// Example:
     /// ```swift
     /// // Restart a search, cancelling any earlier one with the same id:
@@ -215,23 +334,26 @@ extension Effect {
     /// Internal initializer for attaching cancellation metadata.
     /// Not public API; used by the Store.
     init(
-        operation: @escaping () async -> [Action],
-        cancellationId: AnyHashable?,
-        cancelInFlight: Bool,
-        isCancellationRequest: Bool,
-        isNoneMarker: Bool
+        operation: @escaping (@escaping (Action) -> Void) async -> Void,
+        parts: [Effect<Action>],
+        cancellationId: AnyHashable? = nil,
+        cancelInFlight: Bool = false,
+        isCancellationRequest: Bool = false,
+        isNoneMarker: Bool = false
     ) {
         self.operation = operation
+        self.parts = parts
         self.cancellationId = cancellationId
         self.cancelInFlight = cancelInFlight
         self.isCancellationRequest = isCancellationRequest
         self.isNoneMarker = isNoneMarker
     }
 
-    /// Attaches cancellation metadata to an effect.
+    /// Attaches cancellation metadata to an effect. For a combined effect, the id is attached to every part too.
     func attachCancellation(id: AnyHashable, cancelInFlight: Bool) -> Effect {
         Effect(
-            operation: self.operation,
+            operation: operation,
+            parts: parts.map { $0.attachCancellation(id: id, cancelInFlight: cancelInFlight) },
             cancellationId: id,
             cancelInFlight: cancelInFlight,
             isCancellationRequest: false,
@@ -242,7 +364,8 @@ extension Effect {
     /// Converts this effect into a cancellation request for the given id.
     func asCancellationRequest(id: AnyHashable) -> Effect {
         Effect(
-            operation: self.operation,
+            operation: operation,
+            parts: parts,
             cancellationId: id,
             cancelInFlight: true,
             isCancellationRequest: true,
