@@ -44,7 +44,10 @@ public final class Store<State, Action>: ObservableObject {
     /// Actions produced by effects while `holdsEffectActions` is set, in order of arrival and not yet taken
     var heldActions: [HeldEffectAction<Action>] = []
 
-    /// Callers of `takeHeldAction` that are waiting for the next held action, oldest first
+    /// The number of started effects that have not ended, tracked or not
+    var runningEffectCount = 0
+
+    /// Callers of `takeHeldAction` that are waiting for the held actions to change, oldest first
     var arrivalWaiters: [ArrivalWaiter] = []
 
     /// The observation of the parent store's state, kept by the scoped store that it updates.
@@ -90,8 +93,14 @@ public final class Store<State, Action>: ObservableObject {
     ///   effect with the same id is cancelled before the new one starts; otherwise the
     ///   new effect replaces the tracking entry and the older task keeps running untracked.
     ///   A combined effect with an id is one unit under that id.
+    ///   Effects with the same id from one combined effect are also one unit: they do not
+    ///   cancel each other, and cancelling the id stops all of them.
     /// - A cancellation request effect cancels the in-flight effect with its id and
     ///   starts nothing new.
+    ///
+    /// Actions that are ready when an effect starts (`Effect.send(_:)` and `Effect.sequence(_:)`)
+    /// are sent in the order the effects were started. The order in which other effects send
+    /// their actions depends on how long they run.
     ///
     /// The parts of a combined effect run concurrently, so one that never ends does not hold up
     /// another. An effect can produce several actions (see `Effect.sequence(_:)`). They are sent

@@ -43,16 +43,32 @@ struct HeldEffectAction<Action> {
 
     /// The effect that produced the action. Cancelling that effect by id drops the action.
     let origin: TaskBox
+
+    /// Which of the origin's concurrent parts produced the action, or nil for an action that was ready
+    /// when its effect started (see `Effect.immediateActions`)
+    let part: Int?
+
+    /// The actions of one line arrive in a fixed order. The order between lines depends on timing.
+    /// All actions that were ready when their effects started are in one line, the one with no origin.
+    var line: HeldActionLine {
+        HeldActionLine(origin: part == nil ? nil : ObjectIdentifier(origin), part: part)
+    }
 }
 
-/// A caller of `Store.takeHeldAction` waiting for the next held action. It is resumed once: with
-/// `true` when an action arrives, or with `false` when its timer runs out. Internal only.
+/// Identifies held actions that arrive in a fixed order (see `HeldEffectAction.line`)
+struct HeldActionLine: Hashable {
+    let origin: ObjectIdentifier?
+    let part: Int?
+}
+
+/// A caller of `Store.takeHeldAction` waiting for the held actions to change. It is resumed once, when
+/// an action arrives, an effect ends or its timer runs out. Internal only.
 @MainActor
 final class ArrivalWaiter {
-    private var continuation: CheckedContinuation<Bool, Never>?
+    private var continuation: CheckedContinuation<Void, Never>?
     private var timer: Task<Void, Never>?
 
-    init(_ continuation: CheckedContinuation<Bool, Never>) {
+    init(_ continuation: CheckedContinuation<Void, Never>) {
         self.continuation = continuation
     }
 
@@ -65,19 +81,17 @@ final class ArrivalWaiter {
     func startTimer(seconds: TimeInterval) {
         timer = Task { @MainActor in
             try? await Task.sleep(nanoseconds: timeoutNanoseconds(seconds))
-            self.finish(arrived: false)
+            self.finish()
         }
     }
 
-    /// Resumes the waiter once and stops its timer. Returns false if it was already resumed.
-    @discardableResult
-    func finish(arrived: Bool) -> Bool {
-        guard let continuation else { return false }
+    /// Resumes the waiter and stops its timer. Does nothing if it was already resumed.
+    func finish() {
+        guard let continuation else { return }
         self.continuation = nil
         timer?.cancel()
         timer = nil
-        continuation.resume(returning: arrived)
-        return true
+        continuation.resume()
     }
 }
 
@@ -123,44 +137,81 @@ extension Store {
         inflightTasksByID[id] = nil
     }
 
-    /// Runs a unit in a producer task, and passes each action it yields from a delivery task, to the
-    /// store or, while `holdsEffectActions` is set, to the held actions. The delivery task holds the
-    /// store until the stream ends, so a running effect keeps the store alive and its actions are
-    /// still sent after the last outside reference is dropped.
+    /// Starts a unit, and passes each action it yields from a delivery task, to the store or, while
+    /// `holdsEffectActions` is set, to the held actions. The delivery task holds the store until the
+    /// effect ends, so a running effect keeps the store alive and its actions are still sent after the
+    /// last outside reference is dropped.
+    ///
+    /// The actions that are ready when the unit starts are sent first, by the delivery task alone and
+    /// without suspending. Delivery tasks begin on the main actor in the order they were created, so
+    /// units started one after another send these actions in that order.
     @MainActor
     private func launch(_ unit: Effect<Action>) -> TaskBox {
         let box = TaskBox(cancellationId: unit.cancellationId)
-        let stream = AsyncStream<Action> { continuation in
-            box.producer = Task {
-                await unit.deliver { action in _ = continuation.yield(action) }
-                continuation.finish()
+        let leaves = unit.leaves
+        let ready = leaves.compactMap(\.immediateActions).flatMap { $0 }
+        let stream = produce(leaves.filter { $0.immediateActions == nil }, in: box)
+        runningEffectCount += 1
+
+        box.task = Task { @MainActor in
+            // Checked before each action, because the reducer may have cancelled this id while
+            // handling an earlier one. Only a cancellation by id drops the rest. An effect
+            // without an id is not cancelled here, so its actions still arrive.
+            // The delivery task is on the main actor, so nothing can cancel it between the
+            // check and the send.
+            func isCancelledByID() -> Bool { unit.cancellationId != nil && Task.isCancelled }
+
+            for makeAction in ready {
+                if isCancelledByID() { break }
+                if let action = makeAction() {
+                    accept(HeldEffectAction(action: action, origin: box, part: nil))
+                }
             }
-        }
-
-        box.task = Task {
-            for await action in stream {
-                // Checked before each action, because the reducer may have cancelled this id while
-                // handling an earlier one. Only a cancellation by id drops the rest. An effect
-                // without an id is not cancelled here, so its actions still arrive.
-                let cancelledByID = unit.cancellationId != nil && Task.isCancelled
-                if cancelledByID { break }
-
-                // The delivery task is on the main actor, so nothing can cancel it between the
-                // check and the send.
-                if holdsEffectActions {
-                    holdEffectAction(action, from: box)
-                } else {
-                    send(action)
+            if let stream {
+                for await (part, action) in stream {
+                    if isCancelledByID() { break }
+                    accept(HeldEffectAction(action: action, origin: box, part: part))
                 }
             }
 
             box.hasEnded = true
+            runningEffectCount -= 1
             effectBoxes.removeAll { $0 === box }
 
             // Cleanup when finished, only if the entry is still this effect
             releaseIfFinished(box)
+            wakeArrivalWaiters()
         }
         return box
+    }
+
+    /// Runs effects concurrently in the producer task of `box`. The stream gives each action with the
+    /// index of the effect that produced it. Returns nil, and starts no task, if there are no effects.
+    @MainActor
+    private func produce(_ effects: [Effect<Action>], in box: TaskBox) -> AsyncStream<(Int, Action)>? {
+        if effects.isEmpty { return nil }
+        return AsyncStream { continuation in
+            box.producer = Task {
+                await withTaskGroup(of: Void.self) { group in
+                    for (index, effect) in effects.enumerated() {
+                        group.addTask {
+                            await effect.deliver { action in _ = continuation.yield((index, action)) }
+                        }
+                    }
+                }
+                continuation.finish()
+            }
+        }
+    }
+
+    /// Sends an action that an effect produced or, while `holdsEffectActions` is set, holds it.
+    @MainActor
+    private func accept(_ produced: HeldEffectAction<Action>) {
+        if holdsEffectActions {
+            holdEffectAction(produced)
+        } else {
+            send(produced.action)
+        }
     }
 
     /// Stops tracking a finished effect under its id, once none of its held actions are left.
@@ -172,46 +223,77 @@ extension Store {
         }
     }
 
-    /// Appends an action that an effect produced, and wakes the oldest caller waiting for one.
+    /// Appends an action that an effect produced, and wakes the callers waiting for one.
     @MainActor
-    func holdEffectAction(_ action: Action, from origin: TaskBox) {
-        heldActions.append(HeldEffectAction(action: action, origin: origin))
-        while let waiter = arrivalWaiters.first {
-            arrivalWaiters.removeFirst()
-            if waiter.finish(arrived: true) { break }
+    func holdEffectAction(_ held: HeldEffectAction<Action>) {
+        heldActions.append(held)
+        wakeArrivalWaiters()
+    }
+
+    /// Resumes every caller waiting in `takeHeldAction`, so that it looks at the held actions again.
+    @MainActor
+    private func wakeArrivalWaiters() {
+        let waiters = arrivalWaiters
+        arrivalWaiters = []
+        waiters.forEach { $0.finish() }
+    }
+
+    /// Takes the held action that matches `isExpected`, or waits up to `timeout` seconds for it to arrive.
+    ///
+    /// Actions that arrive in a fixed order are only taken in that order: an action does not match while
+    /// an earlier one of its line is held (see `HeldEffectAction.line`). The order between concurrent
+    /// effects depends on timing, so the expected action may be taken before an older one of another line.
+    ///
+    /// If only other actions are held, the oldest of them is taken once no effect is running, because the
+    /// expected action can then no longer arrive, or at the timeout.
+    ///
+    /// The wait suspends the caller and does not block the main actor. Every time it ends, the held actions
+    /// are looked at again, so an action that arrives just as the time runs out is still taken, and one
+    /// that was dropped meanwhile, because its effect was cancelled by id, is not. Taking the last held
+    /// action of a finished effect stops tracking that effect's id.
+    ///
+    /// - Parameters:
+    ///   - timeout: The number of seconds to wait for the action
+    ///   - isExpected: Whether an action is the one the caller waits for
+    /// - Returns: The action taken, or nil if no action is held when the time runs out
+    @MainActor
+    func takeHeldAction(timeout: TimeInterval, matching isExpected: (Action) -> Bool) async -> Action? {
+        let deadline = Date().addingTimeInterval(timeout)
+        while true {
+            if let index = heldActionIndex(matching: isExpected) { return removeHeldAction(at: index) }
+
+            let remaining = deadline.timeIntervalSinceNow
+            let canStillArrive = heldActions.isEmpty || runningEffectCount > 0
+            guard remaining > 0, canStillArrive else { break }
+            await waitForArrival(timeout: remaining)
+        }
+        return heldActions.isEmpty ? nil : removeHeldAction(at: 0)
+    }
+
+    /// The index of the first held action that matches and has no earlier action of its line held.
+    @MainActor
+    private func heldActionIndex(matching isExpected: (Action) -> Bool) -> Int? {
+        var passedLines: Set<HeldActionLine> = []
+        return heldActions.firstIndex { held in
+            passedLines.insert(held.line).inserted && isExpected(held.action)
         }
     }
 
-    /// Takes the oldest held action. If there is none, waits up to `timeout` seconds for one to arrive.
-    ///
-    /// The wait suspends the caller and does not block the main actor. It returns as soon as an
-    /// action arrives. If the arriving action is dropped before the caller resumes, because its effect
-    /// was cancelled by id, the wait goes on. Taking the last held action of a finished effect stops
-    /// tracking that effect's id.
-    ///
-    /// - Parameter timeout: The number of seconds to wait for an action
-    /// - Returns: The action, or nil if none arrived in time
     @MainActor
-    func takeHeldAction(timeout: TimeInterval) async -> Action? {
-        let deadline = Date().addingTimeInterval(timeout)
-        while heldActions.isEmpty {
-            let remaining = deadline.timeIntervalSinceNow
-            guard remaining > 0, await waitForArrival(timeout: remaining) else { return nil }
-        }
-        let held = heldActions.removeFirst()
+    private func removeHeldAction(at index: Int) -> Action {
+        let held = heldActions.remove(at: index)
         releaseIfFinished(held.origin)
         return held.action
     }
 
-    /// Waits until a held action arrives or `timeout` seconds pass. Returns true if an action arrived.
+    /// Waits until a held action arrives, an effect ends or `timeout` seconds pass.
     @MainActor
-    private func waitForArrival(timeout: TimeInterval) async -> Bool {
-        let arrived = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+    private func waitForArrival(timeout: TimeInterval) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             let waiter = ArrivalWaiter(continuation)
             arrivalWaiters.append(waiter)
             waiter.startTimer(seconds: timeout)
         }
         arrivalWaiters.removeAll { $0.isFinished }
-        return arrived
     }
 }

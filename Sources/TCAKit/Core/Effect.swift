@@ -44,6 +44,12 @@ public struct Effect<Action> {
     /// Empty for a single effect.
     let parts: [Effect<Action>]
 
+    /// The actions of an effect that has them ready when it starts (`send(_:)` and `sequence(_:)`), in
+    /// order, or nil for an effect that must run to produce its actions. The Store sends these itself,
+    /// without running `operation`, so that effects started one after another send them in that order.
+    /// Each is made when it is sent, and is nil if `mapActions(_:)` drops it.
+    let immediateActions: [@MainActor () -> Action?]?
+
     // MARK: Cancellation metadata
 
     /// Optional identifier used by the Store to manage cancellation of in-flight effects
@@ -71,6 +77,7 @@ public struct Effect<Action> {
             }
         }
         self.parts = []
+        self.immediateActions = nil
         self.cancellationId = nil
         self.cancelInFlight = false
         self.isCancellationRequest = false
@@ -156,50 +163,12 @@ public struct Effect<Action> {
                 }
             },
             parts: [],
+            immediateActions: immediateActions?.map { makeAction in { makeAction().flatMap(transform) } },
             cancellationId: cancellationId,
             cancelInFlight: cancelInFlight,
             isCancellationRequest: isCancellationRequest,
             isNoneMarker: isNoneMarker
         )
-    }
-
-    /// The units the Store starts or applies, in order. Effects without an id that come from
-    /// one combined effect are merged into one unit, so they take the single id-less slot together.
-    /// A combined effect with an id is one unit. `.none` gives no units.
-    func storeUnits() -> [Effect<Action>] {
-        if isNone { return [] }
-        if parts.isEmpty || cancellationId != nil { return [self] }
-
-        var units: [Effect<Action>] = []
-        var slotIndex: Int?
-        var slotParts: [Effect<Action>] = []
-        for part in parts {
-            for unit in part.storeUnits() {
-                if unit.cancellationId == nil {
-                    if slotIndex == nil {
-                        slotIndex = units.count
-                        units.append(Effect.none)
-                    }
-                    slotParts.append(unit)
-                } else {
-                    units.append(unit)
-                }
-            }
-        }
-        if let index = slotIndex {
-            units[index] = Effect(operation: { _ in }, parts: slotParts)
-        }
-        return units
-    }
-
-    /// Combines effects into one. `.none` effects are left out. With no effects left the result is
-    /// `.none`, and with exactly one it is that effect itself.
-    static func combined(_ effects: [Effect<Action>]) -> Effect<Action> {
-        let live = effects.filter { !$0.isNone }
-        if live.count < 2 {
-            return live.first ?? Effect.none
-        }
-        return Effect(operation: { _ in }, parts: live)
     }
 }
 
@@ -224,7 +193,7 @@ extension Effect {
     /// - Parameter action: The action to send
     /// - Returns: An effect that sends the specified action
     public static func send(_ action: Action) -> Effect {
-        Effect { action }
+        sequence([action])
     }
 
     /// Creates an effect that sends every action of the array, one after another, in array order.
@@ -245,6 +214,7 @@ extension Effect {
                 }
             },
             parts: [],
+            immediateActions: actions.map { action in { action } },
             cancellationId: nil,
             cancelInFlight: false,
             isCancellationRequest: false,
@@ -339,6 +309,7 @@ extension Effect {
     init(
         operation: @escaping (@escaping (Action) async -> Void) async -> Void,
         parts: [Effect<Action>],
+        immediateActions: [@MainActor () -> Action?]? = nil,
         cancellationId: AnyHashable? = nil,
         cancelInFlight: Bool = false,
         isCancellationRequest: Bool = false,
@@ -346,6 +317,7 @@ extension Effect {
     ) {
         self.operation = operation
         self.parts = parts
+        self.immediateActions = immediateActions
         self.cancellationId = cancellationId
         self.cancelInFlight = cancelInFlight
         self.isCancellationRequest = isCancellationRequest
@@ -357,6 +329,7 @@ extension Effect {
         Effect(
             operation: operation,
             parts: parts.map { $0.attachCancellation(id: id, cancelInFlight: cancelInFlight) },
+            immediateActions: immediateActions,
             cancellationId: id,
             cancelInFlight: cancelInFlight,
             isCancellationRequest: false,

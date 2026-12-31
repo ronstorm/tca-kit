@@ -115,10 +115,12 @@ import Foundation
 ///
 /// ## Received actions
 ///
-/// An action that an effect sends is not applied when the effect produces it. TestStore holds it,
-/// in order of arrival, until `receive` takes it, so the state that each `send` and `receive` starts
-/// from does not depend on timing. An effect with a cancellation id stays in flight until its held
-/// actions are received, and cancelling that id drops them.
+/// An action that an effect sends is not applied when the effect produces it. TestStore holds it
+/// until `receive` takes it, so the state that each `send` and `receive` starts from does not depend
+/// on timing. Effects that run at the same time can be received in any order, but the actions of one
+/// effect, and all actions of `Effect.send` and `Effect.sequence`, only in the order they are sent.
+/// An effect with a cancellation id stays in flight until its held actions are received, and
+/// cancelling that id drops them.
 ///
 /// ## Failed assertions
 ///
@@ -224,16 +226,20 @@ public final class TestStore<State, Action> {
 
     /// Receives the next action that an effect sends, and asserts the resulting state change
     ///
-    /// Held actions are received in order of arrival (see `TestStore`). `receive` takes the oldest
-    /// held action, or waits for the next one for up to `timeout` seconds. The wait does not block
-    /// the main actor, and it returns as soon as an action arrives. The default of 2 seconds is
-    /// only the longest wait, so a received action returns at once.
+    /// `receive` takes `action` from the held actions (see `TestStore`), or waits for it for up to
+    /// `timeout` seconds. The wait does not block the main actor, and it returns as soon as the action
+    /// arrives. The default of 2 seconds is only the longest wait, so a received action returns at once.
     ///
-    /// - If the action arrived is `action`, it is applied through the reducer, which starts the effect
+    /// The order in which concurrent effects finish depends on timing, so their actions can be received
+    /// in any order. The actions of one effect must be received in order, and so must all actions of
+    /// `Effect.send` and `Effect.sequence`, in the order their effects were started.
+    ///
+    /// - If `action` arrives, it is applied through the reducer, which starts the effect
     ///   it returns, and the assert closure is checked as in `send`: from the state before the action,
     ///   with every change asserted. Actions are compared as described in `TestStore`.
-    /// - If a different action arrives, one failure names both actions. The action that arrived is
-    ///   still applied once and recorded in the transcript, but the state is not compared.
+    /// - If only different actions arrive, one failure names `action` and the oldest of them. It is
+    ///   reported once no effect is running any more, or at the timeout. That oldest action is still
+    ///   applied once and recorded in the transcript, but the state is not compared.
     /// - If no action arrives in time, one failure is reported. Nothing is applied, the state is left
     ///   as it was, and no step is recorded.
     ///
@@ -259,8 +265,9 @@ public final class TestStore<State, Action> {
         line: UInt = #line,
         column: UInt = #column
     ) async -> TestStore<State, Action> {
-        // Take the oldest held action, or wait for the next one
-        guard let arrived = await store.takeHeldAction(timeout: timeout) else {
+        // Take the expected action, or wait for it. A different one means it did not arrive.
+        let taken = await store.takeHeldAction(timeout: timeout) { valuesAreEqual($0, action) }
+        guard let arrived = taken else {
             reportFailure(
                 "Expected to receive \(action), but no action arrived within \(timeout) seconds",
                 fileID: fileID, filePath: filePath, line: line, column: column

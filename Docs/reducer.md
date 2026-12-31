@@ -173,7 +173,7 @@ let postsReducer: Reducer<AppState, AppAction> = { state, action, dependencies i
 let appReducer = ReducerUtilities.combine(usersReducer, postsReducer)
 ```
 
-The effects of all reducers run, concurrently; none is dropped in favor of another. Each keeps its own cancellation id, `cancelInFlight` flag and cancellation request: on `.refresh` both loads start, and `.cancelUsers` stops only the users load. See the [cancellation rules](effect.md#cancellation-rules).
+The effects of all reducers run, concurrently; none is dropped in favor of another. Each keeps its own cancellation id, `cancelInFlight` flag and cancellation request: on `.refresh` both loads start, and `.cancelUsers` stops only the users load. If two reducers use the same id for the same action, their effects still both run, and cancelling that id stops both. See the [cancellation rules](effect.md#cancellation-rules).
 
 Reducers for different child states and actions, such as a `Reducer<CounterState, CounterAction>` and a `Reducer<UserState, UserAction>`, can't be passed to `combine` directly. `Effect` has no public way to convert its actions to another type, so write the reducers you combine against the parent's `State` and `Action`.
 

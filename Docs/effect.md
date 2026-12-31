@@ -115,7 +115,10 @@ These are the rules that `Store.send` follows.
 **Combined effects** (see [Combine Reducers](reducer.md#combine-reducers)) are handled as if each of their effects were returned alone, in the order they were combined, and they run concurrently.
 - Effects without an id from one combined effect do not cancel each other. They take the single slot together, so the next effect without an id cancels all of them.
 - Each effect with an id is tracked under its own id, and its own `cancelInFlight` and cancellation requests apply.
+- Effects with the same id from one combined effect are tracked together. They do not cancel each other, and cancelling the id stops all of them. If any of them has `cancelInFlight: true`, the effect that was in flight before is cancelled.
 - `.cancellable(id:cancelInFlight:)` applied to the combined effect itself makes it one unit under that id: every part gets this id in place of its own, and a cancellation request inside it no longer cancels anything.
+
+**Order of actions:** the actions of `.send(_:)` and `.sequence(_:)` are ready when the effect starts, so the store sends them in the order it starts the effects. Other effects send their actions when they produce them, so effects that run at the same time can finish in any order, even if they were started one after another.
 
 A running effect keeps its store alive until it finishes or is cancelled.
 

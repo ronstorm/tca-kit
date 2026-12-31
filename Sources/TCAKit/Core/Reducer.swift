@@ -29,7 +29,8 @@ public enum ReducerUtilities {
     /// in the order of the reducers. Started effects run concurrently, so one that never ends
     /// does not hold up another.
     /// - Effects with a cancellation id are tracked each under its own id, so cancelling one id
-    ///   stops only that effect.
+    ///   stops only that effect. Effects with the same id are tracked together: they do not cancel
+    ///   each other, and cancelling the id stops all of them.
     /// - Effects without an id from the same combined effect do not cancel each other. Together they
     ///   take the single id-less slot: the next effect without an id cancels all of them.
     /// - A `.none` effect is left out. If every reducer returns `.none`, or there are no reducers,

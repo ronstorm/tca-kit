@@ -188,11 +188,20 @@ func loadingData() async {
 
 ### Held actions
 
-An action that an effect sends is not applied when the effect produces it. `TestStore` holds it, in order of arrival, until a `receive` takes it. So a `send` never includes the changes made by the actions of effects, and the state does not depend on how fast an effect runs.
+An action that an effect sends is not applied when the effect produces it. `TestStore` holds it until a `receive` takes it. So a `send` never includes the changes made by the actions of effects, and the state does not depend on how fast an effect runs.
+
+### Order
+
+Effects that run at the same time, such as the loads of two [combined reducers](reducer.md#combine-reducers), can finish in any order. So you can receive their actions in any order.
+
+Where the order is fixed, `receive` checks it:
+
+- The actions of one effect must be received in the order the effect sends them.
+- The actions of `.send(_:)` and `.sequence(_:)` must be received in the order the store started those effects. For a combined effect without ids, that is the order of its reducers.
 
 ### Waiting and timeouts
 
-`receive` takes the oldest held action. If there is none, it waits for one that an effect really sends, for up to `timeout` seconds, without blocking the main actor. It returns as soon as an action arrives. The default `timeout` is 2 seconds:
+`receive` takes the action you name from the held actions. If it is not there, `receive` waits for an effect to really send it, for up to `timeout` seconds, without blocking the main actor. It returns as soon as the action arrives. The default `timeout` is 2 seconds:
 
 ```swift
 @Test @MainActor
@@ -218,7 +227,7 @@ func loadingSlowData() async {
 
 A `receive` fails in two ways, besides a wrong state:
 
-- **A different action arrives.** One failure names the expected and the received action. The action that arrived is still applied through the reducer and recorded in the transcript, but your closure is not checked.
+- **Only different actions arrive.** One failure names the expected action and the oldest one received. It is reported once no effect is running any more, or at the timeout. That oldest action is still applied through the reducer and recorded in the transcript, but your closure is not checked.
 - **No action arrives in time.** One failure names the expected action and the timeout. Nothing is applied or recorded.
 
 ### Cancellation
