@@ -53,7 +53,7 @@ import Testing
     }
 
     @Test @MainActor func actionsOfSeveralRunningEffectsAreAppliedOnce() async {
-        // Neither effect has finished when the first action is received.
+        // Both effects are still running when the first `receive` is called.
         let store = TestStore<[String], StoreEffectDeliveryTests.TapAction>(
             initialState: [],
             reducer: { state, action, _ in
