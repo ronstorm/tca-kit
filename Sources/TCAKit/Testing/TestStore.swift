@@ -125,9 +125,14 @@ import Foundation
 /// When the state after `send` or `receive` doesn't match the assertion, or when `receive` gets a
 /// different action or none in time, TestStore reports the failure to the `onFailure` handler passed
 /// to `init`. It calls the handler once, synchronously, from the failing call, and then returns
-/// normally, so the test and the other tests go on. The handler gets a `TestStoreFailure` with the
-/// expected and the actual state and the location of the failing call. After a failure, `state` and
-/// the recorded step hold the store's actual state.
+/// normally, so the test and the other tests go on. The handler gets a `TestStoreFailure` with a
+/// message and the location of the failing call.
+///
+/// For a state mismatch, the message holds the expected and the actual state, and `state` and the
+/// recorded step hold the store's actual state. The other two failures name actions, not states. For
+/// a different action, the message names the expected and the received action, and `state` and the
+/// recorded step hold the store's actual state. When no action arrives in time, the message names the
+/// expected action and the timeout; nothing is recorded, and `state` stays as it was.
 ///
 /// Without `onFailure`, a failed assertion stops the process with `fatalError`. Pass `onFailure`
 /// to report failures to your test framework instead.

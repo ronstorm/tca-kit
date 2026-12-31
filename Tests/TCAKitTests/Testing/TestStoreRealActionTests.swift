@@ -151,10 +151,16 @@ private func waitUntilHeld<State, Action>(_ store: TestStore<State, Action>, cou
         })
 
         _ = await store.send(.start) { $0 = ["start"] }
+        // The effect itself delivers all three actions, and none is applied before it is received
+        await waitUntilHeld(store, count: 3)
+        #expect(store.heldActionCount == 3)
+        #expect(store.state == ["start"])
+
         _ = await store.receive(.alpha) { $0 = ["start", "alpha"] }
         _ = await store.receive(.beta) { $0 = ["start", "alpha", "beta"] }
         _ = await store.receive(.gamma) { $0 = ["start", "alpha", "beta", "gamma"] }
 
+        #expect(store.heldActionCount == 0)
         #expect(store.state == ["start", "alpha", "beta", "gamma"])
         #expect(store.currentTranscript.steps.count == 4)
         #expect(failures.messages.isEmpty)
@@ -177,10 +183,20 @@ private func waitUntilHeld<State, Action>(_ store: TestStore<State, Action>, cou
         )
 
         _ = await store.send(.start) { $0 = ["start"] }
+        // Each part's action is delivered and held, not applied, before it is received
+        await waitUntilHeld(store, count: 1)
+        #expect(store.heldActionCount == 1)
+        #expect(store.state == ["start"])
         _ = await store.receive(.alpha) { $0 = ["start", "alpha"] }
+        #expect(store.heldActionCount == 0)
+
         await gate.open()
+        await waitUntilHeld(store, count: 1)
+        #expect(store.heldActionCount == 1)
+        #expect(store.state == ["start", "alpha"])
         _ = await store.receive(.beta) { $0 = ["start", "alpha", "beta"] }
 
+        #expect(store.heldActionCount == 0)
         #expect(store.state == ["start", "alpha", "beta"])
         #expect(failures.messages.isEmpty)
     }
