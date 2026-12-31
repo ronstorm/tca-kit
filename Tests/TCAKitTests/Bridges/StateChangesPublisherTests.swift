@@ -1,0 +1,310 @@
+//  StateChangesPublisherTests.swift
+//  tca-kit
+//
+//  © 2024 Coding With Amit. All rights reserved.
+
+import Foundation
+import Combine
+import Testing
+@testable import TCAKit
+
+/// Records what a subscription sends. Its methods may run on any thread, so its state is locked.
+private final class RecordingSubscriber<Value>: Subscriber, @unchecked Sendable {
+    typealias Input = Value
+    typealias Failure = Never
+
+    private let lock = NSLock()
+    private var subscription: Subscription?
+    private var receivedValues: [Value] = []
+    private var completionCount = 0
+    private let initialDemand: Subscribers.Demand
+    private let returnedDemand: Subscribers.Demand
+    private let onValue: ((Value) -> Void)?
+
+    init(
+        initialDemand: Subscribers.Demand = .unlimited,
+        returnedDemand: Subscribers.Demand = .none,
+        onValue: ((Value) -> Void)? = nil
+    ) {
+        self.initialDemand = initialDemand
+        self.returnedDemand = returnedDemand
+        self.onValue = onValue
+    }
+
+    var values: [Value] {
+        lock.lock()
+        defer { lock.unlock() }
+        return receivedValues
+    }
+
+    var completions: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return completionCount
+    }
+
+    func receive(subscription: Subscription) {
+        lock.lock()
+        self.subscription = subscription
+        lock.unlock()
+        subscription.request(initialDemand)
+    }
+
+    func receive(_ input: Value) -> Subscribers.Demand {
+        lock.lock()
+        receivedValues.append(input)
+        lock.unlock()
+        onValue?(input)
+        return returnedDemand
+    }
+
+    func receive(completion: Subscribers.Completion<Never>) {
+        lock.lock()
+        completionCount += 1
+        lock.unlock()
+    }
+
+    func request(_ demand: Subscribers.Demand) {
+        lock.lock()
+        let current = subscription
+        lock.unlock()
+        current?.request(demand)
+    }
+
+    func cancel() {
+        lock.lock()
+        let current = subscription
+        lock.unlock()
+        current?.cancel()
+    }
+}
+
+/// Actions of the counter store used by these tests
+private enum ChangeCounterAction {
+    case increment
+}
+
+/// Waits until `condition` holds, checking every few milliseconds, and gives up after `timeout` seconds.
+/// Returns whether the condition held.
+@MainActor
+private func waitUntil(timeout: TimeInterval = 5, _ condition: () -> Bool) async -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while !condition() {
+        if Date() >= deadline { return false }
+        try? await Task.sleep(nanoseconds: 5_000_000)
+    }
+    return true
+}
+
+/// Sends an action synchronously from a callback that runs on the main actor.
+/// Subscriber callbacks run on the main actor, but their type is not main-actor isolated.
+private func sendFromCallback(_ store: Store<Int, ChangeCounterAction>, _ action: ChangeCounterAction) {
+    if #available(macOS 14.0, iOS 17.0, tvOS 17.0, watchOS 10.0, *) {
+        MainActor.assumeIsolated { store.send(action) }
+    } else {
+        Task { @MainActor in store.send(action) }
+    }
+}
+
+@MainActor
+private func makeChangeCounterStore() -> Store<Int, ChangeCounterAction> {
+    Store<Int, ChangeCounterAction>(
+        initialState: 0,
+        reducer: { count, action, _ in
+            switch action {
+            case .increment:
+                count += 1
+                return .none
+            }
+        },
+        dependencies: Dependencies()
+    )
+}
+
+@Suite struct StateChangesPublisherTests {
+    @Test @MainActor
+    func subscriptionSendsStateBeforeAndAfterEachActionInOrder() async {
+        let store = makeChangeCounterStore()
+        let subscriber = RecordingSubscriber<Int>()
+        store.stateChangesPublisher.subscribe(subscriber)
+
+        store.send(.increment)
+        store.send(.increment)
+        store.send(.increment)
+
+        #expect(await waitUntil { subscriber.values.count == 4 })
+        #expect(subscriber.values == [0, 1, 2, 3])
+    }
+
+    @Test @MainActor
+    func limitedSubscriberGetsBufferedValuesOnlyWhenRequested() async {
+        let store = makeChangeCounterStore()
+        let publisher = store.stateChangesPublisher
+        let limited = RecordingSubscriber<Int>(initialDemand: .max(1))
+        publisher.subscribe(limited)
+        let everything = RecordingSubscriber<Int>()
+        publisher.subscribe(everything)
+
+        #expect(await waitUntil { limited.values.count == 1 && everything.values.count == 1 })
+
+        store.send(.increment)
+        store.send(.increment)
+        store.send(.increment)
+        #expect(await waitUntil { everything.values.count == 4 })
+        #expect(limited.values == [0])
+
+        limited.request(.max(3))
+        #expect(await waitUntil { limited.values.count == 4 })
+        #expect(limited.values == [0, 1, 2, 3])
+    }
+
+    @Test @MainActor
+    func demandReturnedFromReceiveIsHonoured() async {
+        let store = makeChangeCounterStore()
+        let publisher = store.stateChangesPublisher
+        let limited = RecordingSubscriber<Int>(initialDemand: .max(1), returnedDemand: .none)
+        publisher.subscribe(limited)
+        let everything = RecordingSubscriber<Int>()
+        publisher.subscribe(everything)
+
+        #expect(await waitUntil { limited.values.count == 1 && everything.values.count == 1 })
+
+        store.send(.increment)
+        store.send(.increment)
+        #expect(await waitUntil { everything.values.count == 3 })
+        #expect(limited.values == [0])
+
+        limited.request(.max(1))
+        #expect(await waitUntil { limited.values.count == 2 })
+        #expect(limited.values == [0, 1])
+    }
+
+    @Test @MainActor
+    func releasingStoreSendsRequestedValuesThenFinishes() async {
+        var store: Store<Int, ChangeCounterAction>? = makeChangeCounterStore()
+        weak var weakStore = store
+        let publisher = store!.stateChangesPublisher
+        let subscriber = RecordingSubscriber<Int>(initialDemand: .max(1))
+        publisher.subscribe(subscriber)
+        #expect(await waitUntil { subscriber.values.count == 1 })
+
+        store!.send(.increment)
+        store!.send(.increment)
+        store = nil
+
+        #expect(weakStore == nil)
+        #expect(subscriber.values == [0])
+        #expect(subscriber.completions == 0)
+
+        subscriber.request(.max(2))
+        #expect(await waitUntil { subscriber.completions == 1 })
+        #expect(subscriber.values == [0, 1, 2])
+        withExtendedLifetime(publisher) {}
+    }
+
+    @Test @MainActor
+    func subscribingAfterStoreIsGoneFinishesWithoutValue() async {
+        var store: Store<Int, ChangeCounterAction>? = makeChangeCounterStore()
+        let publisher = store!.stateChangesPublisher
+        store = nil
+
+        let subscriber = RecordingSubscriber<Int>()
+        publisher.subscribe(subscriber)
+
+        #expect(await waitUntil { subscriber.completions == 1 })
+        #expect(subscriber.values.isEmpty)
+    }
+
+    @Test @MainActor
+    func nothingIsSentAfterCancel() async {
+        let store = makeChangeCounterStore()
+        let publisher = store.stateChangesPublisher
+        var cancelled: RecordingSubscriber<Int>? = RecordingSubscriber<Int>()
+        weak var weakCancelled = cancelled
+        publisher.subscribe(cancelled!)
+        let everything = RecordingSubscriber<Int>()
+        publisher.subscribe(everything)
+        #expect(await waitUntil { cancelled?.values.count == 1 && everything.values.count == 1 })
+
+        cancelled?.cancel()
+        store.send(.increment)
+        store.send(.increment)
+
+        #expect(await waitUntil { everything.values.count == 3 })
+        #expect(cancelled?.values == [0])
+
+        cancelled = nil
+        #expect(await waitUntil { weakCancelled == nil })
+    }
+
+    @Test @MainActor
+    func subscriberThatSendsActionsFromReceiveLosesNoChange() async {
+        let store = makeChangeCounterStore()
+        let subscriber = RecordingSubscriber<Int>(onValue: { value in
+            if value < 3 { sendFromCallback(store, .increment) }
+        })
+        store.stateChangesPublisher.subscribe(subscriber)
+
+        #expect(await waitUntil { subscriber.values.count == 4 })
+        #expect(subscriber.values == [0, 1, 2, 3])
+    }
+
+    @Test @MainActor
+    func scopedStoreSeesChangeMadeThroughParent() async {
+        let parent = makeChangeCounterStore()
+        let child = parent.scope(state: { $0 }, action: { $0 })
+        // Scope observation copies the parent state into the child in a task queued at creation. Let
+        // that task run first, so its copy of the unchanged state is not sent to the subscriber.
+        await Task { @MainActor in }.value
+        let subscriber = RecordingSubscriber<Int>()
+        child.stateChangesPublisher.subscribe(subscriber)
+        #expect(await waitUntil { subscriber.values.count == 1 })
+
+        parent.send(.increment)
+
+        #expect(await waitUntil { subscriber.values.count == 2 })
+        #expect(subscriber.values == [0, 1])
+    }
+
+    @Test @MainActor
+    func statePublisherSendsCurrentStateOnceThenFinishes() async {
+        let store = makeChangeCounterStore()
+        let subscriber = RecordingSubscriber<Int>()
+        store.statePublisher.subscribe(subscriber)
+        #expect(await waitUntil { subscriber.completions == 1 })
+        #expect(subscriber.values == [0])
+
+        store.send(.increment)
+        #expect(subscriber.values == [0])
+        #expect(subscriber.completions == 1)
+    }
+
+    @Test @MainActor
+    func subscribingFromAnotherThreadSendsEveryLaterChange() async {
+        let store = makeChangeCounterStore()
+        let publisher = store.stateChangesPublisher
+        let subscriber = RecordingSubscriber<Int>()
+        await Task.detached {
+            publisher.subscribe(subscriber)
+        }.value
+
+        #expect(await waitUntil { subscriber.values.count == 1 })
+        store.send(.increment)
+        #expect(await waitUntil { subscriber.values.count == 2 })
+        #expect(subscriber.values == [0, 1])
+    }
+
+    @Test func eraseToEffectReturnsValueSentDuringSubscriptionWhenTaskIsCancelled() async {
+        let effect = Just(7).eraseToEffect()
+        let task = Task { await effect.run() }
+        task.cancel()
+        #expect(await task.value == 7)
+    }
+
+    @Test func fromPublisherReturnsValueSentDuringSubscriptionWhenTaskIsCancelled() async {
+        let effect = Effect<Int>.fromPublisher(Just(7))
+        let task = Task { await effect.run() }
+        task.cancel()
+        #expect(await task.value == 7)
+    }
+}

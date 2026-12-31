@@ -36,15 +36,19 @@ import Combine
 /// ## Store to Publisher Bridge
 ///
 /// ```swift
-/// // Convert store state to a Combine publisher
-/// let statePublisher = store.statePublisher
+/// // Subscribe to every state change, starting with the current state
+/// store.stateChangesPublisher
 ///     .map { $0.count }
-///     .eraseToAnyPublisher()
-///
-/// // Subscribe to state changes
-/// statePublisher
+///     .removeDuplicates()
 ///     .sink { count in
-///         print("Count changed to: \(count)")
+///         print("Count is now: \(count)")
+///     }
+///     .store(in: &cancellables)
+///
+/// // Read the current state once, then finish
+/// store.statePublisher
+///     .sink { state in
+///         print("Current count: \(state.count)")
 ///     }
 ///     .store(in: &cancellables)
 /// ```
@@ -186,19 +190,39 @@ public extension Publisher where Failure: Error {
 /// Extension to convert TCAKit stores to Combine publishers
 @available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, *)
 public extension Store {
-    /// Creates a Combine publisher that emits the current state
+    /// Creates a Combine publisher that emits the current state once, then finishes
     ///
-    /// - Returns: A publisher that emits the store's current state
+    /// The value is the store's state at the time of subscription. To keep receiving changes,
+    /// use `stateChangesPublisher`.
+    ///
+    /// - Returns: A publisher that emits the store's current state once, then finishes
     var statePublisher: AnyPublisher<State, Never> {
         return StatePublisher(store: self)
             .eraseToAnyPublisher()
     }
 
-    /// Creates a Combine publisher that emits state changes
+    /// Creates a Combine publisher that emits the current state, then every later state change
     ///
-    /// - Returns: A publisher that emits state changes
+    /// Subscribing sends the state at that moment first. Each later change is then sent once, in
+    /// order, and only after `state` holds the new value. So a subscriber may send actions from its
+    /// closures, and no change is lost. Changes that go beyond the subscriber's demand are kept in
+    /// order and sent when more is requested. The number of queued values is not limited.
+    ///
+    /// An action that leaves the state equal to what it was still sends a value, equal to the one before
+    /// it. State need not be `Equatable`, so the publisher cannot tell. Use `removeDuplicates()` where
+    /// a subscriber needs only actual changes.
+    ///
+    /// Values are delivered on the main thread. Subscribing, requesting and cancelling may happen on any
+    /// thread.
+    ///
+    /// The publisher finishes with `.finished` once the store is deallocated. It sends the values the
+    /// subscriber still has demand for first. Subscribing after that sends only `.finished`. Neither the
+    /// publisher nor a subscription keeps the store alive. After the subscription is cancelled, nothing
+    /// more is sent.
+    ///
+    /// - Returns: A publisher that emits the store's current state, then each later state change
     var stateChangesPublisher: AnyPublisher<State, Never> {
-        return StateChangesPublisher(store: self)
+        return StateChangesPublisher(statePublisher: $state, releaseSignal: releaseSignal)
             .eraseToAnyPublisher()
     }
 }
@@ -219,24 +243,6 @@ private struct StatePublisher<State, Action>: Publisher {
 
     func receive<S>(subscriber: S) where S: Subscriber, Failure == S.Failure, Output == S.Input {
         let subscription = StateSubscription(store: store, subscriber: subscriber)
-        subscriber.receive(subscription: subscription)
-    }
-}
-
-/// A Combine publisher that emits state changes of a TCAKit store
-@available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, *)
-private struct StateChangesPublisher<State, Action>: Publisher {
-    typealias Output = State
-    typealias Failure = Never
-
-    private let store: Store<State, Action>
-
-    init(store: Store<State, Action>) {
-        self.store = store
-    }
-
-    func receive<S>(subscriber: S) where S: Subscriber, Failure == S.Failure, Output == S.Input {
-        let subscription = StateChangesSubscription(store: store, subscriber: subscriber)
         subscriber.receive(subscription: subscription)
     }
 }
@@ -268,40 +274,6 @@ where S.Input == State, S.Failure == Never {
 
     func cancel() {
         isCancelled = true
-    }
-}
-
-/// A Combine subscription that provides state changes of a TCAKit store
-@available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, *)
-private final class StateChangesSubscription<State, Action, S: Subscriber>: Subscription
-where S.Input == State, S.Failure == Never {
-    private let store: Store<State, Action>
-    private let subscriber: S
-    private var isCancelled = false
-    private var task: Task<Void, Never>?
-
-    init(store: Store<State, Action>, subscriber: S) {
-        self.store = store
-        self.subscriber = subscriber
-    }
-
-    func request(_ demand: Subscribers.Demand) {
-        guard !isCancelled, demand > 0 else { return }
-
-        task = Task { @MainActor in
-            // Send initial state
-            let initialState = await store.state
-            _ = subscriber.receive(initialState)
-
-            // In a real implementation, we would observe state changes
-            // For now, we'll just send the initial state and complete
-            subscriber.receive(completion: .finished)
-        }
-    }
-
-    func cancel() {
-        isCancelled = true
-        task?.cancel()
     }
 }
 
