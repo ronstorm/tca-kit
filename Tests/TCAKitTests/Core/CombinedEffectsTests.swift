@@ -9,13 +9,7 @@ import Testing
 final class CombinedFlag: @unchecked Sendable {
     private let lock = NSLock()
     private var value = false
-
-    var isSet: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return value
-    }
-
+    var isSet: Bool { lock.lock(); defer { lock.unlock() }; return value }
     func set() { lock.lock(); value = true; lock.unlock() }
 }
 
@@ -23,12 +17,7 @@ final class CombinedFlag: @unchecked Sendable {
 final class MainThreadCallLog: @unchecked Sendable {
     private let lock = NSLock()
     private var values: [Bool] = []
-
-    var snapshot: [Bool] {
-        lock.lock(); defer { lock.unlock() }
-        return values
-    }
-
+    var snapshot: [Bool] { lock.lock(); defer { lock.unlock() }; return values }
     func record() { lock.lock(); values.append(Thread.isMainThread); lock.unlock() }
 }
 
@@ -38,6 +27,11 @@ enum CombinedStep: Equatable {
     case stop
     case record(String)
 }
+
+/// Identity mappings for the `scope` calls below, which keep every state and action.
+private let keepState: ([String]) -> [String] = { $0 }
+private let keepAction: (CombinedStep) -> CombinedStep = { $0 }
+private let keepMapped: (CombinedStep) -> CombinedStep? = { $0 }
 
 /// Polls `condition` until it holds or the deadline passes.
 @MainActor
@@ -60,9 +54,7 @@ private let recorder: Reducer<[String], CombinedStep> = { state, action, _ in
 
 /// Returns `effect` when the store receives `trigger`, and `.none` otherwise.
 private func onTrigger(_ trigger: CombinedStep, _ effect: Effect<CombinedStep>) -> Reducer<[String], CombinedStep> {
-    return { _, action, _ in
-        action == trigger ? effect : .none
-    }
+    return { _, action, _ in action == trigger ? effect : .none }
 }
 
 /// Waits a while, then yields `action`. Sets `cancelled` if the wait is cut short by cancellation.
@@ -101,10 +93,7 @@ private func neverEnding(_ started: CombinedFlag) -> Effect<CombinedStep> {
 
 /// Sets `flag` when run, and produces no action.
 private func sideEffect(_ flag: CombinedFlag) -> Effect<CombinedStep> {
-    return Effect<CombinedStep> {
-        flag.set()
-        return nil
-    }
+    return Effect<CombinedStep> { flag.set(); return nil }
 }
 
 @MainActor
@@ -192,11 +181,7 @@ private func makeStore(_ reducer: @escaping Reducer<[String], CombinedStep>) -> 
             onTrigger(.start, delayed(.record("b")).cancellable(id: "B")),
             onTrigger(.stop, Effect<CombinedStep>.cancel(id: "A"))
         ))
-        let local = parent.scope(
-            state: { (state: [String]) -> [String] in state },
-            action: { (action: CombinedStep) -> CombinedStep in action },
-            toLocalAction: { (action: CombinedStep) -> CombinedStep? in action }
-        )
+        let local = parent.scope(state: keepState, action: keepAction, toLocalAction: keepMapped)
 
         local.send(.start)
         local.send(.stop)
@@ -214,10 +199,7 @@ private func makeStore(_ reducer: @escaping Reducer<[String], CombinedStep>) -> 
             onTrigger(.start, sideEffect(ranFirst)),
             onTrigger(.start, sideEffect(ranSecond))
         ))
-        let local = parent.scope(
-            state: { (state: [String]) -> [String] in state },
-            action: { (action: CombinedStep) -> CombinedStep in action }
-        )
+        let local = parent.scope(state: keepState, action: keepAction)
 
         local.send(.start)
 
@@ -231,11 +213,10 @@ private func makeStore(_ reducer: @escaping Reducer<[String], CombinedStep>) -> 
             onTrigger(.start, .sequence((1...20).map { CombinedStep.record("a\($0)") })),
             onTrigger(.start, .sequence((1...20).map { CombinedStep.record("b\($0)") }))
         ))
-        let local = parent.scope(
-            state: { (state: [String]) -> [String] in state },
-            action: { (action: CombinedStep) -> CombinedStep in action },
-            toLocalAction: { (action: CombinedStep) -> CombinedStep? in calls.record(); return action }
-        )
+        let local = parent.scope(state: keepState, action: keepAction, toLocalAction: { action in
+            calls.record()
+            return action
+        })
 
         local.send(.start)
 
@@ -355,8 +336,7 @@ private func makeStore(_ reducer: @escaping Reducer<[String], CombinedStep>) -> 
             return base(&state, action, dependencies)
         }
         var store: Store<[String], CombinedStep>? = makeStore(reducer)
-        weak var weakStore: Store<[String], CombinedStep>?
-        weakStore = store
+        weak var weakStore = store
 
         store?.send(.start)
         // The caller drops its last reference while the effect is still running
@@ -381,6 +361,27 @@ private func makeStore(_ reducer: @escaping Reducer<[String], CombinedStep>) -> 
 
         #expect(await waitUntil { store.state.count == 3 })
         #expect(store.state.sorted() == ["n1", "n2", "n3"])
+    }
+
+    @Test @MainActor func combinedEffectWithOnlyIDsLeavesTheIDLessSlotAlone() async {
+        let freeCancelled = CombinedFlag()
+        let withIDs = ReducerUtilities.combine(
+            onTrigger(.next, delayed(.record("a")).cancellable(id: "A")),
+            onTrigger(.next, delayed(.record("b")).cancellable(id: "B"))
+        )
+        let store = makeStore(ReducerUtilities.combine(
+            recorder,
+            onTrigger(.start, delayed(.record("free"), cancelled: freeCancelled)),
+            withIDs
+        ))
+
+        store.send(.start)
+        store.send(.next)
+
+        #expect(await waitUntil { store.state.count == 3 })
+        #expect(store.state.sorted() == ["a", "b", "free"])
+        // The id-less effect that was running holds the slot, and no id-only effect takes it
+        #expect(!freeCancelled.isSet)
     }
 
     @Test @MainActor func runReturnsFirstActionOfFirstPartThatProducesOne() async {
