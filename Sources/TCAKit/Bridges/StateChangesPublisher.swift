@@ -49,6 +49,10 @@ private final class MainActorBox<Value>: @unchecked Sendable {
 /// the store holds it. Changes are queued here and sent later on the main actor, so a subscriber may
 /// send actions from its callbacks. Changes that arrive without demand stay queued. All mutable state is
 /// guarded by `lock`, and the subscriber is called without it.
+///
+/// The feed subscription keeps this subscription alive until it is cancelled or completes, so a subscriber
+/// need not retain the subscription it receives. The feed subscription is released by `cancel()` and once
+/// the subscriber has received `.finished`. Both break the reference cycle through the feed closure.
 @available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, *)
 private final class StateChangesSubscription<State, S: Subscriber>: Subscription, @unchecked Sendable
 where S.Input == State, S.Failure == Never {
@@ -108,8 +112,9 @@ where S.Input == State, S.Failure == Never {
             attachOnMainActor(feed: feed)
         } else {
             let source = MainActorBox(feed)
-            Task { @MainActor [weak self] in
-                self?.attachOnMainActor(feed: source.value)
+            // Captures self strongly, so the subscription is not released before it attaches.
+            Task { @MainActor in
+                self.attachOnMainActor(feed: source.value)
             }
         }
     }
@@ -121,10 +126,11 @@ where S.Input == State, S.Failure == Never {
         guard !cancelled else { return }
 
         // The feed replays its current event at once: the state, or the release of a store that is gone.
-        let subscription = feed.sink { [weak self] event in
+        // The closure keeps this subscription alive until feedCancellable is cleared in cancel() or drain().
+        let subscription = feed.sink { event in
             switch event {
-            case .state(let state): self?.stateChanged(state)
-            case .released: self?.storeWasReleased()
+            case .state(let state): self.stateChanged(state)
+            case .released: self.storeWasReleased()
             }
         }
 
@@ -175,8 +181,8 @@ where S.Input == State, S.Failure == Never {
     }
 
     private func scheduleDrain() {
-        Task { @MainActor [weak self] in
-            self?.drain()
+        Task { @MainActor in
+            self.drain()
         }
     }
 

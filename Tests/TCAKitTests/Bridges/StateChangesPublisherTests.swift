@@ -121,7 +121,66 @@ private func makeChangeCounterStore() -> Store<Int, ChangeCounterAction> {
     )
 }
 
+/// Records values and completions, and requests everything without keeping the subscription it receives,
+/// as Apple's sample subscribers do.
+private final class NonRetainingSubscriber<Value>: Subscriber, @unchecked Sendable {
+    typealias Input = Value
+    typealias Failure = Never
+
+    private let lock = NSLock()
+    private var receivedValues: [Value] = []
+    private var completionCount = 0
+
+    var values: [Value] {
+        lock.lock()
+        defer { lock.unlock() }
+        return receivedValues
+    }
+
+    var completions: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return completionCount
+    }
+
+    func receive(subscription: Subscription) {
+        subscription.request(.unlimited)
+    }
+
+    func receive(_ input: Value) -> Subscribers.Demand {
+        lock.lock()
+        receivedValues.append(input)
+        lock.unlock()
+        return .none
+    }
+
+    func receive(completion: Subscribers.Completion<Never>) {
+        lock.lock()
+        completionCount += 1
+        lock.unlock()
+    }
+}
+
 @Suite struct StateChangesPublisherTests {
+    @Test @MainActor
+    func subscriptionThatSubscriberDoesNotRetainKeepsSendingUntilStoreIsGone() async {
+        var store: Store<Int, ChangeCounterAction>? = makeChangeCounterStore()
+        weak var weakStore = store
+        let subscriber = NonRetainingSubscriber<Int>()
+        store!.stateChangesPublisher.subscribe(subscriber)
+
+        // Nothing but the feed holds the subscription, so the initial value must still arrive.
+        #expect(await waitUntil { subscriber.values == [0] })
+        store!.send(.increment)
+        store!.send(.increment)
+        #expect(await waitUntil { subscriber.values == [0, 1, 2] })
+
+        store = nil
+        #expect(weakStore == nil)
+        #expect(await waitUntil { subscriber.completions == 1 })
+        #expect(subscriber.values == [0, 1, 2])
+    }
+
     @Test @MainActor
     func subscriptionSendsStateBeforeAndAfterEachActionInOrder() async {
         let store = makeChangeCounterStore()
