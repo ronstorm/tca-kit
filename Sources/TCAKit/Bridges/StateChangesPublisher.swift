@@ -31,11 +31,15 @@ final class StateFeed<State>: @unchecked Sendable {
     /// Makes `event` the current event and delivers it to every listener.
     func send(_ event: StoreStateEvent<State>) {
         lock.lock()
-        defer { lock.unlock() }
+        // Kept until the lock is released. Releasing the old state can release a subscription to this
+        // feed that the state owned, and cancelling that subscription locks `lock` again.
+        let previous = current
         current = event
         for listener in listeners.values {
             listener(event)
         }
+        lock.unlock()
+        withExtendedLifetime(previous) {}
     }
 
     /// Delivers the current event to `listener` now, then each later event, until the returned cancellable
