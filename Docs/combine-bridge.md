@@ -226,7 +226,7 @@ A `Store` is isolated to the main actor, so read these properties there.
 `stateChangesPublisher` sends the current state, then every later change:
 
 - **First value:** the state at the time of subscription.
-- **Later changes:** each is sent once, in order, after the store holds the new state. Every action sends a value, even if the state stays equal. Use `removeDuplicates()` if you need only actual changes. A subscriber may send actions from its closures.
+- **Later changes:** each is sent once, in order, after the store holds the new state. Every action sends a value, even if the state stays equal, and a scoped store also sends one each time it copies its parent's state. Use `removeDuplicates()` if you need only actual changes. A subscriber may send actions from its closures.
 - **Demand and buffering:** changes beyond the subscriber's demand are buffered in order and sent as more is requested. The buffer has no limit, so a subscriber that never requests keeps every change until it cancels.
 - **Finishing:** once the store is deallocated, the subscriber gets the buffered values it has demand for, then `.finished`. When its demand runs out first, the rest are dropped. A subscription made after the store is gone gets only `.finished`.
 - **Lifetime:** neither the publisher nor a subscription keeps the store alive. Nothing more is sent after cancellation.

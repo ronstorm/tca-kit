@@ -193,8 +193,9 @@ public extension Publisher where Failure: Error {
 public extension Store {
     /// Creates a Combine publisher that emits the current state once, then finishes
     ///
-    /// The value is the store's state at the time of subscription. To keep receiving changes,
-    /// use `stateChangesPublisher`.
+    /// The state is read on the main actor shortly after the subscriber requests the value, not at the
+    /// moment of subscription, so an action sent in between is included. To keep receiving changes, use
+    /// `stateChangesPublisher`.
     ///
     /// - Returns: A publisher that emits the store's current state once, then finishes
     var statePublisher: AnyPublisher<State, Never> {
@@ -213,8 +214,8 @@ public extension Store {
     /// buffer is not limited, so a subscriber that never requests keeps every change until it cancels.
     ///
     /// Every action sends a value, even one that leaves the state equal to what it was, because State
-    /// need not be `Equatable` and the publisher cannot tell. Use `removeDuplicates()` where a subscriber
-    /// needs only actual changes.
+    /// need not be `Equatable` and the publisher cannot tell. A scoped store also sends a value each time
+    /// it copies its parent's state. Use `removeDuplicates()` where a subscriber needs only actual changes.
     ///
     /// Once the store is deallocated, the subscriber gets the buffered values it still has demand for, in
     /// order, and then `.finished`. When its demand runs out first, it gets `.finished` at once and the

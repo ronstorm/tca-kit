@@ -3,11 +3,13 @@
 
 /// A failed `TestStore` assertion, passed to the `onFailure` handler of `TestStore`
 ///
-/// `message` says what was expected and what the store actually had. The location is that of the
+/// `message` says what was expected and what happened instead. The location is that of the
 /// `send` or `receive` call that failed, taken from the `fileID`, `filePath`, `line` and `column`
 /// parameters of that call. Both `TestStore` and the handler are described in `TestStore`.
 public struct TestStoreFailure {
-    /// The failed assertion, with the expected and the actual state
+    /// What failed. For a state that doesn't match, it holds the expected and the actual state. When
+    /// `receive` gets a different action, it names the expected and the received action, and when no
+    /// action arrives in time, the expected action and the timeout.
     public let message: String
 
     /// The file ID of the failing call, as `#fileID` gives it
