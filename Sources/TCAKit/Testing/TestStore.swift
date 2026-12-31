@@ -102,6 +102,17 @@ import Foundation
 /// }
 /// ```
 ///
+/// ## Asserting changes
+///
+/// Every change that `send` or `receive` makes to the state must be asserted in its closure.
+/// The closure starts from the state before the action, so it only needs to write the values
+/// the action changed, and the result must match the actual state. A change that the closure
+/// leaves out fails the test, even when the closure makes other changes. An empty closure
+/// asserts that nothing changed.
+///
+/// States are compared with `==` when `State` is Equatable at run time, and otherwise by their
+/// `String(describing:)` text, which a custom description can leave incomplete.
+///
 /// ## Failed assertions
 ///
 /// When the state after `send` or `receive` doesn't match the assertion, TestStore reports the
@@ -148,6 +159,10 @@ public final class TestStore<State, Action> {
 
     /// Sends an action and asserts the resulting state change
     ///
+    /// The assert closure is applied to the state from before the action, and the result must
+    /// equal the actual state. Every change the action makes must be asserted; an empty closure
+    /// asserts that nothing changed. States are compared as described in `TestStore`.
+    ///
     /// If the assertion fails, the failure is reported to `onFailure`, or the process stops
     /// if there is no `onFailure`. The location parameters default to the call site, so the
     /// failure points at the test's line.
@@ -169,30 +184,17 @@ public final class TestStore<State, Action> {
         line: UInt = #line,
         column: UInt = #column
     ) async -> TestStore<State, Action> {
-        let previousState = currentState
+        // The state just before the action is where the expected state starts
+        let previousState = await store.state
 
         // Send the action to the store
         store.send(action)
 
-        // Update our current state
-        var newState = await store.state
-        assert(&newState)
-
-        // Verify the state matches our assertion
-        if !areStatesEqual(previousState, newState) {
-            // The assertion modified the state, so we need to verify it matches the actual state
-            let actualState = await store.state
-            if !areStatesEqual(newState, actualState) {
-                reportFailure(TestStoreFailure(
-                    message: failureMessage(expected: newState, actual: actualState),
-                    fileID: fileID,
-                    filePath: filePath,
-                    line: line,
-                    column: column
-                ))
-                newState = actualState
-            }
-        }
+        var expectedState = previousState
+        assert(&expectedState)
+        let newState = await verifiedState(
+            expected: expectedState, fileID: fileID, filePath: filePath, line: line, column: column
+        )
 
         // Record the test step
         let step = TestStep<State, Action>(
@@ -215,6 +217,10 @@ public final class TestStore<State, Action> {
     /// so that the action isn't applied again. This can't undo an effect that has already sent
     /// its action, and it doesn't stop effects that have a cancellation id.
     ///
+    /// The assert closure is applied to the state from before the action, and the result must
+    /// equal the actual state. Every change the action makes must be asserted; an empty closure
+    /// asserts that nothing changed. States are compared as described in `TestStore`.
+    ///
     /// If the assertion fails, the failure is reported to `onFailure`, or the process stops
     /// if there is no `onFailure`. The location parameters default to the call site.
     ///
@@ -235,28 +241,18 @@ public final class TestStore<State, Action> {
         line: UInt = #line,
         column: UInt = #column
     ) async -> TestStore<State, Action> {
-        let previousState = currentState
+        // The state just before the action is where the expected state starts
+        let previousState = await store.state
 
         // Send the action to the store, instead of the effect it stands for
         store.discardEffectsWithoutID()
         store.send(action)
 
-        // Update our current state
-        var newState = await store.state
-        assert(&newState)
-
-        // Verify the state matches our assertion
-        let actualState = await store.state
-        if !areStatesEqual(newState, actualState) {
-            reportFailure(TestStoreFailure(
-                message: failureMessage(expected: newState, actual: actualState),
-                fileID: fileID,
-                filePath: filePath,
-                line: line,
-                column: column
-            ))
-            newState = actualState
-        }
+        var expectedState = previousState
+        assert(&expectedState)
+        let newState = await verifiedState(
+            expected: expectedState, fileID: fileID, filePath: filePath, line: line, column: column
+        )
 
         // Record the test step
         let step = TestStep<State, Action>(
@@ -304,14 +300,44 @@ public final class TestStore<State, Action> {
         onFailure(failure)
     }
 
+    /// Reports a mismatch between the expected and the actual state, and returns the actual state.
+    @MainActor
+    private func verifiedState(
+        expected expectedState: State,
+        fileID: StaticString,
+        filePath: StaticString,
+        line: UInt,
+        column: UInt
+    ) async -> State {
+        let actualState = await store.state
+        if !areStatesEqual(expectedState, actualState) {
+            reportFailure(TestStoreFailure(
+                message: failureMessage(expected: expectedState, actual: actualState),
+                fileID: fileID,
+                filePath: filePath,
+                line: line,
+                column: column
+            ))
+        }
+        return actualState
+    }
+
     private func failureMessage(expected: State, actual: State) -> String {
         return "State assertion failed. Expected: \(expected), Actual: \(actual)"
     }
 
+    /// Compares with `==` when `State` is Equatable at run time, otherwise by description.
     private func areStatesEqual(_ lhs: State, _ rhs: State) -> Bool {
-        // For now, we'll use a simple approach
-        // In a real implementation, we might want to use reflection or make State conform to Equatable
+        if let lhsEquatable = lhs as? any Equatable, let rhsEquatable = rhs as? any Equatable {
+            return Self.isEqual(lhsEquatable, rhsEquatable)
+        }
         return String(describing: lhs) == String(describing: rhs)
+    }
+
+    /// Opens the existential `lhs` to its concrete type, so that `==` can be used on it.
+    private static func isEqual<Value: Equatable>(_ lhs: Value, _ rhs: any Equatable) -> Bool {
+        guard let rhs = rhs as? Value else { return false }
+        return lhs == rhs
     }
 }
 

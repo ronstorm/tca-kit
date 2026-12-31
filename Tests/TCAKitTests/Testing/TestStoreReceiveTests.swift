@@ -80,7 +80,7 @@ import Testing
         _ = await store.receive(.delivered("first")) { $0 = ["first"] }
         _ = await store.receive(.delivered("second")) { $0 = ["first", "second"] }
         try? await Task.sleep(nanoseconds: 150_000_000)
-        _ = await store.send(.delivered("end")) { _ in } // reads the state as it is
+        _ = await store.send(.delivered("end")) { $0 = ["first", "second", "end"] }
         #expect(store.state == ["first", "second", "end"])
     }
 
