@@ -163,7 +163,9 @@ public struct Effect<Action> {
                 }
             },
             parts: [],
-            immediateActions: immediateActions?.map { makeAction in { makeAction().flatMap(transform) } },
+            immediateActions: immediateActions?.map { makeAction in
+                { @MainActor in makeAction().flatMap(transform) }
+            },
             cancellationId: cancellationId,
             cancelInFlight: cancelInFlight,
             isCancellationRequest: isCancellationRequest,
