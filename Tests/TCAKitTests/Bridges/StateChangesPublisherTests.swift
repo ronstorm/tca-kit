@@ -9,6 +9,7 @@ import Testing
 @testable import TCAKit
 
 /// Records what a subscription sends. Its methods may run on any thread, so its state is locked.
+/// With `retainsSubscription` false it drops the subscription it receives, as Apple's sample subscribers do.
 private final class RecordingSubscriber<Value>: Subscriber, @unchecked Sendable {
     typealias Input = Value
     typealias Failure = Never
@@ -19,15 +20,18 @@ private final class RecordingSubscriber<Value>: Subscriber, @unchecked Sendable 
     private var completionCount = 0
     private let initialDemand: Subscribers.Demand
     private let returnedDemand: Subscribers.Demand
+    private let retainsSubscription: Bool
     private let onValue: ((Value) -> Void)?
 
     init(
         initialDemand: Subscribers.Demand = .unlimited,
         returnedDemand: Subscribers.Demand = .none,
+        retainsSubscription: Bool = true,
         onValue: ((Value) -> Void)? = nil
     ) {
         self.initialDemand = initialDemand
         self.returnedDemand = returnedDemand
+        self.retainsSubscription = retainsSubscription
         self.onValue = onValue
     }
 
@@ -45,7 +49,7 @@ private final class RecordingSubscriber<Value>: Subscriber, @unchecked Sendable 
 
     func receive(subscription: Subscription) {
         lock.lock()
-        self.subscription = subscription
+        if retainsSubscription { self.subscription = subscription }
         lock.unlock()
         subscription.request(initialDemand)
     }
@@ -106,6 +110,18 @@ private func sendFromCallback(_ store: Store<Int, ChangeCounterAction>, _ action
     }
 }
 
+/// Subscribes on a background thread, and returns once that subscribe has returned, or false at the deadline.
+/// The main actor is blocked meanwhile, so the subscribe must not need it.
+@MainActor
+private func subscribeOffMain(_ publisher: AnyPublisher<Int, Never>, _ subscriber: RecordingSubscriber<Int>) -> Bool {
+    let done = DispatchSemaphore(value: 0)
+    DispatchQueue.global().async {
+        publisher.subscribe(subscriber)
+        done.signal()
+    }
+    return done.wait(timeout: .now() + 5) == .success
+}
+
 @MainActor
 private func makeChangeCounterStore() -> Store<Int, ChangeCounterAction> {
     Store<Int, ChangeCounterAction>(
@@ -121,52 +137,12 @@ private func makeChangeCounterStore() -> Store<Int, ChangeCounterAction> {
     )
 }
 
-/// Records values and completions, and requests everything without keeping the subscription it receives,
-/// as Apple's sample subscribers do.
-private final class NonRetainingSubscriber<Value>: Subscriber, @unchecked Sendable {
-    typealias Input = Value
-    typealias Failure = Never
-
-    private let lock = NSLock()
-    private var receivedValues: [Value] = []
-    private var completionCount = 0
-
-    var values: [Value] {
-        lock.lock()
-        defer { lock.unlock() }
-        return receivedValues
-    }
-
-    var completions: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return completionCount
-    }
-
-    func receive(subscription: Subscription) {
-        subscription.request(.unlimited)
-    }
-
-    func receive(_ input: Value) -> Subscribers.Demand {
-        lock.lock()
-        receivedValues.append(input)
-        lock.unlock()
-        return .none
-    }
-
-    func receive(completion: Subscribers.Completion<Never>) {
-        lock.lock()
-        completionCount += 1
-        lock.unlock()
-    }
-}
-
 @Suite struct StateChangesPublisherTests {
     @Test @MainActor
     func subscriptionThatSubscriberDoesNotRetainKeepsSendingUntilStoreIsGone() async {
         var store: Store<Int, ChangeCounterAction>? = makeChangeCounterStore()
         weak var weakStore = store
-        let subscriber = NonRetainingSubscriber<Int>()
+        let subscriber = RecordingSubscriber<Int>(retainsSubscription: false)
         store!.stateChangesPublisher.subscribe(subscriber)
 
         // Nothing but the feed holds the subscription, so the initial value must still arrive.
@@ -323,6 +299,35 @@ private final class NonRetainingSubscriber<Value>: Subscriber, @unchecked Sendab
     }
 
     @Test @MainActor
+    func subscriptionMadeOffMainSendsStateAtSubscribeThenEveryLaterChange() async {
+        let store = makeChangeCounterStore()
+        let subscriber = RecordingSubscriber<Int>()
+        // The subscribe returns before this turn sends anything, so the state at subscription is 0.
+        #expect(subscribeOffMain(store.stateChangesPublisher, subscriber))
+
+        store.send(.increment)
+        store.send(.increment)
+        store.send(.increment)
+
+        #expect(await waitUntil { subscriber.values.count == 4 })
+        #expect(subscriber.values == [0, 1, 2, 3])
+    }
+
+    @Test @MainActor
+    func subscriptionMadeOffMainFinishesWithInitialValueWhenStoreIsReleasedInSameTurn() async {
+        var store: Store<Int, ChangeCounterAction>? = makeChangeCounterStore()
+        weak var weakStore = store
+        let subscriber = RecordingSubscriber<Int>()
+        #expect(subscribeOffMain(store!.stateChangesPublisher, subscriber))
+
+        // The last reference goes in the same turn as the subscribe, so the subscriber must still get the state.
+        store = nil
+        #expect(weakStore == nil)
+        #expect(await waitUntil { subscriber.completions == 1 })
+        #expect(subscriber.values == [0])
+    }
+
+    @Test @MainActor
     func scopedStoreSeesChangeMadeThroughParent() async {
         let parent = makeChangeCounterStore()
         let child = parent.scope(state: { $0 }, action: { $0 })
@@ -350,21 +355,6 @@ private final class NonRetainingSubscriber<Value>: Subscriber, @unchecked Sendab
         store.send(.increment)
         #expect(subscriber.values == [0])
         #expect(subscriber.completions == 1)
-    }
-
-    @Test @MainActor
-    func subscribingFromAnotherThreadSendsEveryLaterChange() async {
-        let store = makeChangeCounterStore()
-        let publisher = store.stateChangesPublisher
-        let subscriber = RecordingSubscriber<Int>()
-        await Task.detached {
-            publisher.subscribe(subscriber)
-        }.value
-
-        #expect(await waitUntil { subscriber.values.count == 1 })
-        store.send(.increment)
-        #expect(await waitUntil { subscriber.values.count == 2 })
-        #expect(subscriber.values == [0, 1])
     }
 
     @Test func eraseToEffectReturnsValueSentDuringSubscriptionWhenTaskIsCancelled() async {

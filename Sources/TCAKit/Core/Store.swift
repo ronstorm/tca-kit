@@ -42,11 +42,11 @@ public final class Store<State, Action>: ObservableObject {
     private var parentObservation: AnyCancellable?
 
     /// The state after each change, and the release of the store. It replays the current event to a
-    /// new subscriber. `state` sends each new value from its `didSet`, once it is stored, so a
+    /// new subscriber, from any thread. `state` sends each new value from its `didSet`, once it is stored, so a
     /// subscription that starts during a `@Published` willSet still gets the change. `deinit` sends
     /// `.released`, since `@Published` does not complete when its object goes away. It does not refer
     /// to the store, so subscribers that keep it do not keep the store alive.
-    let stateFeed: CurrentValueSubject<StoreStateEvent<State>, Never>
+    let stateFeed: StateFeed<State>
 
     /// Creates a new store with initial state and a reducer
     ///
@@ -60,7 +60,7 @@ public final class Store<State, Action>: ObservableObject {
         dependencies: Dependencies
     ) {
         self.state = initialState
-        self.stateFeed = CurrentValueSubject(.state(initialState))
+        self.stateFeed = StateFeed(.state(initialState))
         self.reducer = reducer
         self.dependencies = dependencies
     }

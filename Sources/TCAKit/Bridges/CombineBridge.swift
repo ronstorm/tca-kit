@@ -223,7 +223,8 @@ public extension Store {
     /// cancelled, nothing more is sent.
     ///
     /// Values are delivered on the main thread. Subscribing, requesting and cancelling may happen on any
-    /// thread.
+    /// thread. A subscription made on another thread still gets the state at the moment it subscribed,
+    /// even if the main actor sends actions right after.
     ///
     /// - Returns: A publisher that emits the store's current state, then each later state change
     var stateChangesPublisher: AnyPublisher<State, Never> {
