@@ -206,8 +206,7 @@ private func makeAppReducer(_ gates: FeedGates) -> Reducer<AppState, FeedAction>
     }
 }
 
-/// `Effect` has no public `map`, so the parent store uses the feature's action type too. The scoped store
-/// then passes each action through, and `scope(state:action:toLocalAction:)` localizes its effects.
+/// `Effect` has no public `map`, so the scoped store passes each feature action through unchanged.
 private func embedFeedAction(_ action: FeedAction) -> FeedAction { action }
 private func localizeFeedAction(_ action: FeedAction) -> FeedAction? { action }
 
@@ -225,7 +224,7 @@ private func recordFailure(_ failure: TestStoreFailure) {
 /// Which store a test uses: a plain store of the feature, or a store scoped from a parent store
 enum EffectUsageStoreKind: CaseIterable { case plain, scoped }
 
-/// The store under test. A scoped store already keeps its parent alive, and the harness holds it as well.
+/// The store under test, and for a scoped store its parent
 @MainActor
 private struct Harness {
     let parent: Store<AppState, FeedAction>?
@@ -267,8 +266,8 @@ private func waitUntil(_ condition: @MainActor () -> Bool) async -> Bool {
 /// How many times `action` is in `applied`
 private func count(of action: FeedAction, in applied: [FeedAction]) -> Int { applied.filter { $0 == action }.count }
 
-/// Checks what `start` delivers when every effect runs: the start, the two sequence actions in order, and one
-/// each of the publisher's and the task's actions. The publisher and the task may arrive in either order.
+/// Checks what `start` delivers: the start, the two sequence actions in order, and one each of the publisher's
+/// and the task's actions, which may arrive in either order.
 private func expectStartDelivered(_ applied: [FeedAction]) {
     #expect(applied.count == 5)
     #expect(applied.first == .start)
@@ -280,7 +279,6 @@ private func expectStartDelivered(_ applied: [FeedAction]) {
 // MARK: - Tests
 
 @Suite struct EffectUsageTests {
-
     @Test(arguments: EffectUsageStoreKind.allCases) @MainActor
     func storeDeliversEveryActionOfTheCombinedEffect(_ kind: EffectUsageStoreKind) async {
         let store = makeHarness(kind, FeedGates(publisherOpen: true, taskOpen: true)).store
@@ -317,32 +315,34 @@ private func expectStartDelivered(_ applied: [FeedAction]) {
 
     @Test(arguments: EffectUsageStoreKind.allCases) @MainActor
     func cancellingTheTaskIdStopsOnlyTheTaskEffect(_ kind: EffectUsageStoreKind) async {
-        let gates = FeedGates(publisherOpen: true, taskOpen: false)
+        // Every effect waits, and the cancel is sent in the same turn as `start`, so nothing has sent yet
+        let gates = FeedGates(publisherOpen: false, taskOpen: false)
         let store = makeHarness(kind, gates).store
 
         store.send(.start)
-        #expect(await waitUntil { store.state.applied.count == 4 })
-
         store.send(.cancelTask)
-        // The task's wait ends by cancellation, so its operation is over. It can't send an action now.
+        // The task's gate is closed, so only the cancellation can end its wait
         #expect(await waitUntil { gates.task.waitHasEnded })
+
+        // The sequence is not cancelled, so its second action arrives. Then the publisher gate opens.
+        #expect(await waitUntil { store.state.applied.contains(.sequenceSecond) })
+        gates.publisher.send(true)
+        #expect(await waitUntil { store.state.applied.contains(.published) })
+
+        // Sent only now: the sentinel's id-less effect would cancel a publisher that still waits
         store.send(.requestSentinel)
         #expect(await waitUntil { store.state.applied.contains(.sentinel) })
 
-        let applied = store.state.applied
-        #expect(applied.count == 7)
-        #expect(!applied.contains(.taskFinished(taskResult)))
-        #expect(count(of: .sequenceFirst, in: applied) == 1)
-        #expect(count(of: .sequenceSecond, in: applied) == 1)
-        #expect(count(of: .published, in: applied) == 1)
+        #expect(store.state.applied == [
+            .start, .cancelTask, .sequenceFirst, .sequenceSecond, .published, .requestSentinel, .sentinel
+        ])
     }
 
     @Test(arguments: EffectUsageStoreKind.allCases) @MainActor
     func sendingTwiceInOneTurnDeliversBothSendsSequenceAndPublisherActions(_ kind: EffectUsageStoreKind) async {
         let store = makeHarness(kind, FeedGates(publisherOpen: true, taskOpen: false)).store
 
-        // Nothing has run yet, so the second send cancels the first send's id-less effects before they start.
-        // Those effects must still deliver their actions.
+        // The second send cancels the first send's id-less effects before they start; they must still deliver
         store.send(.start)
         store.send(.start)
 
