@@ -21,6 +21,9 @@ final class MainThreadCallLog: @unchecked Sendable {
     func record() { lock.lock(); values.append(Thread.isMainThread); lock.unlock() }
 }
 
+/// Holds a weak reference, so a test can check that the object it pointed to was released.
+final class WeakBox<Value: AnyObject> { weak var value: Value?; init(_ value: Value?) { self.value = value } }
+
 enum CombinedStep: Equatable {
     case start
     case next
@@ -37,10 +40,7 @@ private let keepMapped: (CombinedStep) -> CombinedStep? = { $0 }
 @MainActor
 private func waitUntil(timeout: Double = 5, _ condition: @MainActor () -> Bool) async -> Bool {
     let deadline = Date().addingTimeInterval(timeout)
-    while Date() < deadline {
-        if condition() { return true }
-        try? await Task.sleep(nanoseconds: 2_000_000)
-    }
+    while Date() < deadline, !condition() { try? await Task.sleep(nanoseconds: 2_000_000) }
     return condition()
 }
 
@@ -339,14 +339,14 @@ private func makeStore(_ reducer: @escaping Reducer<[String], CombinedStep>) -> 
             return base(&state, action, dependencies)
         }
         var store: Store<[String], CombinedStep>? = makeStore(reducer)
-        weak let weakStore = store
+        let weakStore = WeakBox(store)
 
         store?.send(.start)
         // The caller drops its last reference while the effect is still running
         store = nil
 
         #expect(await waitUntil { reduced.isSet })
-        #expect(await waitUntil { weakStore == nil })
+        #expect(await waitUntil { weakStore.value == nil })
     }
 
     @Test @MainActor func nestedCombineDeliversEveryAction() async {
