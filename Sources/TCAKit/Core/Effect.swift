@@ -38,7 +38,7 @@ extension Effect {
 public struct Effect<Action> {
     /// Runs the operation of a single effect and passes each action it produces, in order,
     /// to the closure it is given. A combined effect has no operation of its own.
-    private let operation: (@escaping (Action) -> Void) async -> Void
+    private let operation: (@escaping (Action) async -> Void) async -> Void
 
     /// The effects a combined effect runs concurrently, in the order they were combined.
     /// Empty for a single effect.
@@ -67,7 +67,7 @@ public struct Effect<Action> {
     public init(_ operation: @escaping () async -> Action?) {
         self.operation = { emit in
             if let action = await operation() {
-                emit(action)
+                await emit(action)
             }
         }
         self.parts = []
@@ -117,7 +117,7 @@ public struct Effect<Action> {
 
     /// Runs the whole effect, passing each action to `emit` as soon as it is produced.
     /// The parts of a combined effect run concurrently; each part's actions arrive in order.
-    func deliver(_ emit: @escaping (Action) -> Void) async {
+    func deliver(_ emit: @escaping (Action) async -> Void) async {
         if parts.isEmpty {
             await operation(emit)
             return
@@ -132,7 +132,9 @@ public struct Effect<Action> {
     }
 
     /// Creates a copy of this effect whose actions go through `transform`, dropping those mapped to nil.
-    /// The structure and the cancellation metadata of the effect are kept.
+    /// The structure and the cancellation metadata of the effect are kept. `transform` runs on the
+    /// main actor, one action at a time, so it may read and write main-actor state, even when the
+    /// parts of a combined effect emit at the same time.
     func mapActions<LocalAction>(_ transform: @escaping (Action) -> LocalAction?) -> Effect<LocalAction> {
         if !parts.isEmpty {
             return Effect<LocalAction>(
@@ -147,8 +149,9 @@ public struct Effect<Action> {
         return Effect<LocalAction>(
             operation: { emit in
                 await self.operation { action in
-                    if let local = transform(action) {
-                        emit(local)
+                    let local = await MainActor.run { transform(action) }
+                    if let local = local {
+                        await emit(local)
                     }
                 }
             },
@@ -238,7 +241,7 @@ extension Effect {
         Effect(
             operation: { emit in
                 for action in actions {
-                    emit(action)
+                    await emit(action)
                 }
             },
             parts: [],
@@ -334,7 +337,7 @@ extension Effect {
     /// Internal initializer for attaching cancellation metadata.
     /// Not public API; used by the Store.
     init(
-        operation: @escaping (@escaping (Action) -> Void) async -> Void,
+        operation: @escaping (@escaping (Action) async -> Void) async -> Void,
         parts: [Effect<Action>],
         cancellationId: AnyHashable? = nil,
         cancelInFlight: Bool = false,

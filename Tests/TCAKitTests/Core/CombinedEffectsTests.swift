@@ -16,11 +16,20 @@ final class CombinedFlag: @unchecked Sendable {
         return value
     }
 
-    func set() {
-        lock.lock()
-        value = true
-        lock.unlock()
+    func set() { lock.lock(); value = true; lock.unlock() }
+}
+
+/// Records whether each call happened on the main thread.
+final class MainThreadCallLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [Bool] = []
+
+    var snapshot: [Bool] {
+        lock.lock(); defer { lock.unlock() }
+        return values
     }
+
+    func record() { lock.lock(); values.append(Thread.isMainThread); lock.unlock() }
 }
 
 enum CombinedStep: Equatable {
@@ -215,6 +224,26 @@ private func makeStore(_ reducer: @escaping Reducer<[String], CombinedStep>) -> 
         #expect(await waitUntil { ranFirst.isSet && ranSecond.isSet })
     }
 
+    @Test @MainActor func localActionMappingRunsOnMainActorForEveryPartAction() async {
+        let calls = MainThreadCallLog()
+        let parent = makeStore(ReducerUtilities.combine(
+            recorder,
+            onTrigger(.start, .sequence((1...20).map { CombinedStep.record("a\($0)") })),
+            onTrigger(.start, .sequence((1...20).map { CombinedStep.record("b\($0)") }))
+        ))
+        let local = parent.scope(
+            state: { (state: [String]) -> [String] in state },
+            action: { (action: CombinedStep) -> CombinedStep in action },
+            toLocalAction: { (action: CombinedStep) -> CombinedStep? in calls.record(); return action }
+        )
+
+        local.send(.start)
+
+        // Both parts emit 20 actions each, and every one is mapped on the main thread
+        #expect(await waitUntil { calls.snapshot.count == 40 })
+        #expect(calls.snapshot.allSatisfy { $0 })
+    }
+
     @Test @MainActor func cancellableCombinedEffectStopsEveryPartOnCancel() async {
         let cancelledOne = CombinedFlag()
         let cancelledTwo = CombinedFlag()
@@ -326,7 +355,8 @@ private func makeStore(_ reducer: @escaping Reducer<[String], CombinedStep>) -> 
             return base(&state, action, dependencies)
         }
         var store: Store<[String], CombinedStep>? = makeStore(reducer)
-        weak let weakStore = store
+        weak var weakStore: Store<[String], CombinedStep>?
+        weakStore = store
 
         store?.send(.start)
         // The caller drops its last reference while the effect is still running

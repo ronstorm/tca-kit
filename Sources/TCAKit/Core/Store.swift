@@ -144,8 +144,10 @@ public final class Store<State, Action>: ObservableObject {
     ///
     /// Each action of the parent effect is passed through `toLocalAction` in order; if it
     /// returns nil, only that action is dropped and the others are still sent. The effect's
-    /// structure is kept, so a combined effect's parts still run concurrently. Each effect's
-    /// cancellation id, `cancelInFlight` flag and cancellation-request status are preserved.
+    /// structure is kept, so a combined effect's parts still run concurrently. `toLocalAction` runs
+    /// on the main actor, one action at a time, so it may use main-actor state even when parts emit
+    /// together. Each effect's cancellation id, `cancelInFlight` flag and cancellation-request status
+    /// are preserved.
     ///
     /// - Parameters:
     ///   - toLocalState: Extracts local state from parent state
