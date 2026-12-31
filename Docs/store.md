@@ -122,7 +122,7 @@ let displayStore = parentStore.scope(
 )
 ```
 
-The effects still run, but **all of their actions are dropped**. Cancellation metadata is not carried over either: `.cancel(id:)` cancels nothing, and every effect other than `.none` is treated as an [effect without an id](effect.md#cancellation-rules). Use this variant only when the child needs no actions back from effects.
+The effects still run, but **all of their actions are dropped**. Cancellation metadata is not carried over either, so this store treats every effect other than `.none` as an [effect without an id](effect.md#cancellation-rules): starting it cancels the previous effect this store started. Ids and `cancelInFlight` are ignored. That includes `.cancel(id:)`: the request does not look for its id, but cancels the previous effect, whatever id that effect was given. An unrelated cancellation request can therefore stop work such as a save. Use this variant only when the child needs no actions back from effects and it is safe for each effect to cancel the one before it.
 
 Each store tracks the effects it starts, so cancelling an id in one store does not cancel an effect started by another.
 
