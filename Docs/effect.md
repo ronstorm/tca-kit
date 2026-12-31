@@ -120,7 +120,9 @@ These are the rules that `Store.send` follows.
 
 **Order of actions:** the actions of `.send(_:)` and `.sequence(_:)` are ready when the effect starts, so the store sends them in the order it starts the effects. Other effects send their actions when they produce them, so effects that run at the same time can finish in any order, even if they were started one after another.
 
-A running effect keeps its store alive until it finishes or is cancelled.
+A running effect keeps its store alive until it ends, so its actions are still sent after you release the store. An effect that has not begun to run when the store is released never runs. So an effect that keeps restarting itself through its own action, such as a poll or a timer, stops soon after its store is released: the wait that is running ends, and the next one doesn't start.
+
+That holds only if nothing else keeps the store alive at that moment. Two repeating effects in one store can keep each other going, and so can a repeating effect and a long one that overlaps each restart. Give such effects a cancellation id, and send an action that cancels them before you release the store.
 
 ## Effect Sequences
 

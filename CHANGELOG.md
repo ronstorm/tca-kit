@@ -15,7 +15,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - **Existing tests can start to fail:** `TestStore.send` and `TestStore.receive` fail for every state change the test doesn't assert, even when the closure asserts other changes. An empty closure asserts that nothing changed. States are compared with `==` when they are `Equatable`, and otherwise by their `String(describing:)` text
 - **Existing tests can start to fail:** `TestStore.receive` waits for an action that an effect really sends, instead of sending the expected action itself. It fails if a different action arrives, or if none arrives within `timeout`. Actions from effects are held, and don't change the state until `receive` takes them. Actions of effects that run at the same time can be received in any order; those of one effect, and those of `Effect.send` and `Effect.sequence`, must be received in the order they are sent
-- A `Store` stays alive from the moment `send` starts an effect until that effect ends. Before, releasing the store in the same main-actor turn as `send` dropped the effect without running it; now the effect runs and its actions are applied. An effect that never ends keeps its store alive unless it is cancelled
 
 ### Fixed
 - `Store` sends every action of an `Effect.sequence`, in order

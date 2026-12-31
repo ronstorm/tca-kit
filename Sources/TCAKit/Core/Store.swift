@@ -109,8 +109,14 @@ public final class Store<State, Action>: ObservableObject {
     /// the reducer handling one of its earlier actions, the actions not yet sent are dropped. Until
     /// its last action is sent, such an effect stays tracked under its id. An effect without a
     /// cancellation id still sends all its actions, even when it is cancelled by the next id-less
-    /// effect. A running effect keeps the store alive until it finishes or is cancelled, so its actions
-    /// are still sent after the caller drops its last reference to the store.
+    /// effect.
+    ///
+    /// A running effect keeps the store alive until it ends, so its actions are still sent after the
+    /// caller drops its last reference to the store. An effect that has not begun to run by then never
+    /// runs: one started in the same main-actor turn, or the next one of a chain in which each effect's
+    /// action starts another, such as a poll. So such a chain ends soon after its store is released,
+    /// unless other effects of the store that are still running keep it alive when the next one is due.
+    /// Give a chain that runs beside others a cancellation id, and cancel it.
     ///
     /// While `holdsEffectActions` is set (by `TestStore`), an action an effect produces is held
     /// instead of sent, and it is applied only when `takeHeldAction` takes it. An effect with an

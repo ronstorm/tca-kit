@@ -328,27 +328,6 @@ private func makeStore(_ reducer: @escaping Reducer<[String], CombinedStep>) -> 
         store.send(.stop) // Stops the never-ending part so that it does not outlive the test
     }
 
-    @Test @MainActor func runningEffectKeepsStoreAliveUntilItsActionIsSent() async {
-        let reduced = CombinedFlag()
-        let base = ReducerUtilities.combine(
-            recorder,
-            onTrigger(.start, delayed(.record("late")))
-        )
-        let reducer: Reducer<[String], CombinedStep> = { state, action, dependencies in
-            if action == .record("late") { reduced.set() }
-            return base(&state, action, dependencies)
-        }
-        var store: Store<[String], CombinedStep>? = makeStore(reducer)
-        let weakStore = WeakBox(store)
-
-        store?.send(.start)
-        // The caller drops its last reference while the effect is still running
-        store = nil
-
-        #expect(await waitUntil { reduced.isSet })
-        #expect(await waitUntil { weakStore.value == nil })
-    }
-
     @Test @MainActor func nestedCombineDeliversEveryAction() async {
         let inner = ReducerUtilities.combine(
             onTrigger(.start, .send(.record("n1"))),

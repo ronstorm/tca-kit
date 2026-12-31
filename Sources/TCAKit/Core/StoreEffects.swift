@@ -138,9 +138,13 @@ extension Store {
     }
 
     /// Starts a unit, and passes each action it yields from a delivery task, to the store or, while
-    /// `holdsEffectActions` is set, to the held actions. The delivery task holds the store until the
-    /// effect ends, so a running effect keeps the store alive and its actions are still sent after the
-    /// last outside reference is dropped.
+    /// `holdsEffectActions` is set, to the held actions.
+    ///
+    /// Both tasks hold the store weakly until they begin, and the delivery task then holds it until the
+    /// effect ends. So a running effect keeps the store alive, and its actions are still sent after the
+    /// last outside reference is dropped. An effect that has not begun when the store is deallocated never
+    /// runs, which ends a chain of effects that each start the next one, such as a poll, unless another
+    /// running effect still holds the store.
     ///
     /// The actions that are ready when the unit starts are sent first, by the delivery task alone and
     /// without suspending. Delivery tasks begin on the main actor in the order they were created, so
@@ -150,10 +154,13 @@ extension Store {
         let box = TaskBox(cancellationId: unit.cancellationId)
         let leaves = unit.leaves
         let ready = leaves.compactMap(\.immediateActions).flatMap { $0 }
-        let stream = produce(leaves.filter { $0.immediateActions == nil }, in: box)
+        let toRun = leaves.filter { $0.immediateActions == nil }
+        let stream = produce(toRun, in: box)
         runningEffectCount += 1
 
-        box.task = Task { @MainActor in
+        box.task = Task { @MainActor [weak self] in
+            guard let self else { return }
+
             // Checked before each action, because the reducer may have cancelled this id while
             // handling an earlier one. Only a cancellation by id drops the rest. An effect
             // without an id is not cancelled here, so its actions still arrive.
@@ -168,9 +175,16 @@ extension Store {
                 }
             }
             if let stream {
-                for await (part, action) in stream {
-                    if isCancelledByID() { break }
-                    accept(HeldEffectAction(action: action, origin: box, part: part))
+                var running = toRun.count
+                for await (part, actions) in stream {
+                    running -= 1
+                    for action in actions {
+                        if isCancelledByID() { break }
+                        accept(HeldEffectAction(action: action, origin: box, part: part))
+                    }
+                    // Ends without suspending again after the last action, so that this task lets go of the
+                    // store before an effect that the action started begins.
+                    if running == 0 || isCancelledByID() { break }
                 }
             }
 
@@ -185,17 +199,21 @@ extension Store {
         return box
     }
 
-    /// Runs effects concurrently in the producer task of `box`. The stream gives each action with the
-    /// index of the effect that produced it. Returns nil, and starts no task, if there are no effects.
+    /// Runs effects concurrently in the producer task of `box`. The stream has one element for each
+    /// effect, when it ends: its index and its actions, of which there is at most one, because an effect
+    /// with more has them ready (see `Effect.immediateActions`). Returns nil, and starts no task, if there
+    /// are no effects.
     @MainActor
-    private func produce(_ effects: [Effect<Action>], in box: TaskBox) -> AsyncStream<(Int, Action)>? {
+    private func produce(_ effects: [Effect<Action>], in box: TaskBox) -> AsyncStream<(Int, [Action])>? {
         if effects.isEmpty { return nil }
         return AsyncStream { continuation in
-            box.producer = Task {
+            box.producer = Task { @MainActor [weak self] in
+                guard self != nil else { return continuation.finish() }
                 await withTaskGroup(of: Void.self) { group in
                     for (index, effect) in effects.enumerated() {
                         group.addTask {
-                            await effect.deliver { action in _ = continuation.yield((index, action)) }
+                            let actions = await effect.collectAll()
+                            continuation.yield((index, actions))
                         }
                     }
                 }
