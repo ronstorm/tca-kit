@@ -18,7 +18,11 @@ import Combine
 @MainActor
 public final class Store<State, Action>: ObservableObject {
     /// The current state of the store
-    @Published public private(set) var state: State
+    ///
+    /// Each new value is also sent to `stateFeed` from this `didSet`, after it is stored.
+    @Published public private(set) var state: State {
+        didSet { stateFeed.send(.state(state)) }
+    }
 
     /// The reducer function that handles actions and updates state
     private let reducer: Reducer<State, Action>
@@ -28,10 +32,34 @@ public final class Store<State, Action>: ObservableObject {
 
     /// The unfinished effects that have no cancellation id, oldest first. All but the last
     /// were cancelled when the next one started, but may still produce an action.
-    private var effectBoxes: [TaskBox] = []
+    var effectBoxes: [TaskBox] = []
 
-    /// In-flight tasks keyed by cancellation id
-    private var inflightTasksByID: [AnyHashable: Task<Void, Never>] = [:]
+    /// In-flight effects keyed by cancellation id
+    var inflightTasksByID: [AnyHashable: TaskBox] = [:]
+
+    /// Set by `TestStore`. When true, an action an effect produces is appended to `heldActions`
+    /// instead of being sent, so it is applied only when `takeHeldAction` takes it.
+    var holdsEffectActions = false
+
+    /// Actions produced by effects while `holdsEffectActions` is set, in order of arrival and not yet taken
+    var heldActions: [HeldEffectAction<Action>] = []
+
+    /// The number of started effects that have not ended, tracked or not
+    var runningEffectCount = 0
+
+    /// Callers of `takeHeldAction` that are waiting for the held actions to change, oldest first
+    var arrivalWaiters: [ArrivalWaiter] = []
+
+    /// The observation of the parent store's state, kept by the scoped store that it updates.
+    /// Deallocating the scoped store cancels it.
+    private var parentObservation: AnyCancellable?
+
+    /// The state after each change, and the release of the store. It replays the current event to a
+    /// new subscriber, from any thread. `state` sends each new value from its `didSet`, once it is stored, so a
+    /// subscription that starts during a `@Published` willSet still gets the change. `deinit` sends
+    /// `.released`, since `@Published` does not complete when its object goes away. It does not refer
+    /// to the store, so subscribers that keep it do not keep the store alive.
+    let stateFeed: StateFeed<State>
 
     /// Creates a new store with initial state and a reducer
     ///
@@ -45,6 +73,7 @@ public final class Store<State, Action>: ObservableObject {
         dependencies: Dependencies
     ) {
         self.state = initialState
+        self.stateFeed = StateFeed(.state(initialState))
         self.reducer = reducer
         self.dependencies = dependencies
     }
@@ -52,101 +81,67 @@ public final class Store<State, Action>: ObservableObject {
     /// Sends an action to the store for processing
     ///
     /// The action is run through the reducer immediately, then the returned effect is started.
-    /// Effects are managed as follows:
+    /// A combined effect (see `ReducerUtilities.combine`) is handled as if each of its effects
+    /// were returned alone, in the order they were combined. Effects are managed as follows:
     /// - A `.none` effect starts nothing and leaves every running effect alone.
     /// - Any other effect without a cancellation id shares a single slot: it cancels the
     ///   previous effect that has no cancellation id before it starts. That asks the previous
-    ///   operation to stop; if it produces an action anyway, the action is still sent.
+    ///   operation to stop; if it produces actions anyway, they are still sent. The effects
+    ///   without an id from one combined effect start together and take the slot together.
     /// - An effect with a cancellation id is tracked under that id, independently of
     ///   the id-less slot and of other ids. If `cancelInFlight` is true, any in-flight
     ///   effect with the same id is cancelled before the new one starts; otherwise the
     ///   new effect replaces the tracking entry and the older task keeps running untracked.
+    ///   A combined effect with an id is one unit under that id.
+    ///   Effects with the same id from one combined effect are also one unit: they do not
+    ///   cancel each other, and cancelling the id stops all of them.
     /// - A cancellation request effect cancels the in-flight effect with its id and
     ///   starts nothing new.
     ///
-    /// If an effect produces an action, that action is sent back to the store, unless the
-    /// effect has a cancellation id and was cancelled.
+    /// Actions that are ready when an effect starts (`Effect.send(_:)` and `Effect.sequence(_:)`)
+    /// are sent in the order the effects were started. The order in which other effects send
+    /// their actions depends on how long they run.
+    ///
+    /// The parts of a combined effect run concurrently, so one that never ends does not hold up
+    /// another. An effect can produce several actions (see `Effect.sequence(_:)`). They are sent
+    /// back to the store one at a time, in order, each going through the reducer before the next
+    /// is sent. If the effect has a cancellation id and is cancelled, whether by the store or by
+    /// the reducer handling one of its earlier actions, the actions not yet sent are dropped. Until
+    /// its last action is sent, such an effect stays tracked under its id. An effect without a
+    /// cancellation id still sends all its actions, even when it is cancelled by the next id-less
+    /// effect.
+    ///
+    /// A running effect keeps the store alive until it ends, so its actions are still sent after the
+    /// caller drops its last reference to the store. An effect that has not begun to run by then never
+    /// runs: one started in the same main-actor turn, or the next one of a chain in which each effect's
+    /// action starts another, such as a poll. So such a chain ends soon after its store is released,
+    /// unless other effects of the store that are still running keep it alive when the next one is due.
+    /// Give a chain that runs beside others a cancellation id, and cancel it.
+    ///
+    /// While `holdsEffectActions` is set (by `TestStore`), an action an effect produces is held
+    /// instead of sent, and it is applied only when `takeHeldAction` takes it. An effect with an
+    /// id stays tracked until its held actions are taken, and cancelling its id drops them.
     ///
     /// - Parameter action: The action to send
     @MainActor
     public func send(_ action: Action) {
         let effect = reducer(&state, action, dependencies)
-
-        // Handle cancellation request effects
-        if effect.isCancellationRequest, let id = effect.cancellationId {
-            inflightTasksByID[id]?.cancel()
-            inflightTasksByID[id] = nil
-            return
+        for unit in effect.storeUnits() {
+            startUnit(unit)
         }
-
-        // If the effect is associated with a cancellation id and requires cancelling in-flight
-        if let id = effect.cancellationId, effect.cancelInFlight {
-            inflightTasksByID[id]?.cancel()
-            inflightTasksByID[id] = nil
-        }
-
-        // A .none effect leaves any running effect alone and starts no task
-        if effect.isNone {
-            return
-        }
-
-        // Cancel previous single task behavior when no cancellation id is provided
-        if effect.cancellationId == nil {
-            effectBoxes.last?.task?.cancel()
-        }
-
-        // Run the new effect
-        // The task's own handle, so it can tell whether its action is still wanted
-        // and whether the dictionary entry still belongs to it.
-        let box = TaskBox()
-        let task = Task { [weak self] in
-            guard let self = self else { return }
-
-            let nextAction = await effect.run()
-
-            self.effectBoxes.removeAll { $0 === box }
-
-            // Only a cancellation by id drops the action. An effect without an id is also
-            // cancelled by the next one, and actions sent back to back must all arrive.
-            let cancelledByID = effect.cancellationId != nil && Task.isCancelled
-
-            // The task is on the main actor here, so nothing can cancel it between the
-            // check and the send.
-            if let nextAction = nextAction, !cancelledByID, !box.isDiscarded {
-                self.send(nextAction)
-            }
-
-            // Cleanup when finished, only if the entry is still this task
-            if let id = effect.cancellationId, let mine = box.task,
-               self.inflightTasksByID[id] == mine {
-                self.inflightTasksByID[id] = nil
-            }
-        }
-        box.task = task
-
-        if let id = effect.cancellationId {
-            inflightTasksByID[id] = task
-        } else {
-            effectBoxes.append(box)
-        }
-    }
-
-    /// Cancels every unfinished effect that has no cancellation id and drops its action, even
-    /// if its operation ignores the cancellation. For `TestStore`, which sends those actions itself.
-    func discardEffectsWithoutID() {
-        for box in effectBoxes {
-            box.task?.cancel()
-            box.isDiscarded = true
-        }
-        effectBoxes = []
     }
 
     /// Creates a scoped store that only sees a portion of the parent state and actions
     ///
-    /// This variant has no way to map parent actions back to local actions, so the
-    /// output action of the parent effect is dropped: the effect still runs, but
-    /// nothing is fed back into the scoped store. Cancellation metadata is also not
-    /// carried over. Use `scope(state:action:toLocalAction:)` to localize effect output.
+    /// This variant has no way to map parent actions back to local actions, so every
+    /// action of the parent effect is dropped: every effect of it still runs, concurrently
+    /// if it is a combined effect, but nothing is fed back into the scoped store.
+    /// Cancellation metadata is also not carried over.
+    /// Use `scope(state:action:toLocalAction:)` to localize effect output.
+    ///
+    /// The scoped store keeps its parent alive, because its reducer needs the parent to handle
+    /// actions. The observation of parent state does not keep either store alive: it holds both
+    /// weakly and ends when the scoped store is deallocated.
     ///
     /// - Parameters:
     ///   - toLocalState: A function that extracts local state from parent state
@@ -171,33 +166,30 @@ public final class Store<State, Action>: ObservableObject {
 
                 // Transform the effect to work with local actions
                 return Effect<LocalAction> {
-                    // Without an extractor, we drop parent actions
-                    _ = await effect.run()
+                    // Without an extractor, we drop every parent action; the whole effect still runs
+                    await effect.deliver { _ in }
                     return nil
                 }
             },
             dependencies: dependencies
         )
 
-        // Observe parent state changes and update local state
-        Task { [weak self, weak localStore] in
-            guard let self = self, let localStore = localStore else { return }
-
-            for await _ in self.$state.values {
-                await MainActor.run {
-                    localStore.state = toLocalState(self.state)
-                }
-            }
-        }
-
+        observeState(of: localStore, toLocalState: toLocalState)
         return localStore
     }
 
     /// Creates a scoped store that maps parent effects back into local actions using an extractor
     ///
-    /// The parent effect's output is passed through `toLocalAction`; if it returns nil
-    /// the output is dropped. The effect's cancellation id, `cancelInFlight` flag and
-    /// cancellation-request status are preserved.
+    /// Each action of the parent effect is passed through `toLocalAction` in order; if it
+    /// returns nil, only that action is dropped and the others are still sent. The effect's
+    /// structure is kept, so a combined effect's parts still run concurrently. `toLocalAction` runs
+    /// on the main actor, one action at a time, so it may use main-actor state even when parts emit
+    /// together. Each effect's cancellation id, `cancelInFlight` flag and cancellation-request status
+    /// are preserved.
+    ///
+    /// The scoped store keeps its parent alive, because its reducer needs the parent to handle
+    /// actions. The observation of parent state does not keep either store alive: it holds both
+    /// weakly and ends when the scoped store is deallocated.
     ///
     /// - Parameters:
     ///   - toLocalState: Extracts local state from parent state
@@ -221,48 +213,43 @@ public final class Store<State, Action>: ObservableObject {
                 // Stay .none, so that it leaves the local store's running effect alone
                 if parentEffect.isNone { return .none }
 
-                // Map parent effect's output back to a local action while preserving cancellation metadata
-                return Effect<LocalAction>(
-                    operation: {
-                        if let nextParent = await parentEffect.run(), let nextLocal = toLocalAction(nextParent) {
-                            return nextLocal
-                        }
-                        return nil
-                    },
-                    cancellationId: parentEffect.cancellationId,
-                    cancelInFlight: parentEffect.cancelInFlight,
-                    isCancellationRequest: parentEffect.isCancellationRequest,
-                    isNoneMarker: false
-                )
+                // Map each parent action in order, keeping the effect's structure and metadata
+                return parentEffect.mapActions(toLocalAction)
             },
             dependencies: dependencies
         )
 
-        // Observe parent state changes and update local state
-        Task { [weak self, weak localStore] in
-            guard let self = self, let localStore = localStore else { return }
-
-            for await _ in self.$state.values {
-                await MainActor.run {
-                    localStore.state = toLocalState(self.state)
-                }
-            }
-        }
-
+        observeState(of: localStore, toLocalState: toLocalState)
         return localStore
     }
 
-    deinit {
-        effectBoxes.forEach { $0.task?.cancel() }
-        inflightTasksByID.values.forEach { $0.cancel() }
+    /// Keeps `localStore.state` in step with this store's state, without keeping either store alive.
+    ///
+    /// The subscription is stored on `localStore`, so deallocating it ends the observation. It holds
+    /// both stores weakly, and nothing waits on this store's state once the observation ends.
+    /// `@Published` delivers the new value in `willSet`, while `state` still holds the old one, and
+    /// possibly during a `send` on `localStore`. So each delivery, including the initial one made
+    /// when the subscription starts (which can be inside a change of this store's state), schedules
+    /// a main-actor task that reads this store's current state when it runs. Each such task copies
+    /// the newest state, so a task never writes an older state than one already applied.
+    private func observeState<LocalState, LocalAction>(
+        of localStore: Store<LocalState, LocalAction>,
+        toLocalState: @escaping (State) -> LocalState
+    ) {
+        localStore.parentObservation = $state
+            .sink { [weak self, weak localStore] _ in
+                Task { @MainActor [weak self, weak localStore] in
+                    guard let self, let localStore else { return }
+                    localStore.state = toLocalState(self.state)
+                }
+            }
     }
-}
 
-/// Holds a reference to a task so the task body can refer to itself.
-private final class TaskBox {
-    var task: Task<Void, Never>?
-    /// The task's action must not be sent, whether or not its operation stops.
-    var isDiscarded = false
+    deinit {
+        effectBoxes.forEach { $0.cancelAll() }
+        inflightTasksByID.values.forEach { $0.cancelAll() }
+        stateFeed.send(.released)
+    }
 }
 
 // MARK: - Store Utilities

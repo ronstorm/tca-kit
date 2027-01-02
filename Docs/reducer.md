@@ -95,11 +95,19 @@ case .reset:
 ```swift
 case .loadData:
     state.isLoading = true
-    return .task {
-        let data = try await dependencies.dataService.loadData()
-        return .dataLoaded(data)
-    }
+    return .task(
+        operation: { () async -> AppAction in
+            do {
+                return .dataLoaded(try await dependencies.dataService.loadData())
+            } catch {
+                return .loadFailed(error)
+            }
+        },
+        transform: { action in action }
+    )
 ```
+
+If a throwing operation passed to `.task` fails, nothing is sent, so catch errors inside the operation. See [Effect](effect.md#error-handling).
 
 ## Using Dependencies
 
@@ -119,19 +127,55 @@ case .createUser(let name):
 ## Reducer Composition
 
 ### Combine Reducers
+`ReducerUtilities.combine` runs reducers that share one `State` and one `Action` type. Each reducer runs in order on the same state:
+
 ```swift
-func appReducer(
-    state: inout AppState,
-    action: AppAction,
-    dependencies: Dependencies
-) -> Effect<AppAction> {
-    let counterEffect = counterReducer(&state.counter, action, dependencies)
-    let userEffect = userReducer(&state.user, action, dependencies)
-    
-    // Return the first non-none effect, or .none
-    return counterEffect.isNone ? userEffect : counterEffect
+let usersReducer: Reducer<AppState, AppAction> = { state, action, dependencies in
+    switch action {
+    case .refresh:
+        return .task(
+            operation: { () async -> Result<[User], Error> in
+                do {
+                    return .success(try await dependencies.userService.loadUsers())
+                } catch {
+                    return .failure(error)
+                }
+            },
+            transform: { result in .usersResponse(result) }
+        )
+        .cancellable(id: "users", cancelInFlight: true)
+    case .cancelUsers:
+        return .cancel(id: "users")
+    default:
+        return .none
+    }
 }
+
+let postsReducer: Reducer<AppState, AppAction> = { state, action, dependencies in
+    switch action {
+    case .refresh:
+        return .task(
+            operation: { () async -> Result<[Post], Error> in
+                do {
+                    return .success(try await dependencies.postService.loadPosts())
+                } catch {
+                    return .failure(error)
+                }
+            },
+            transform: { result in .postsResponse(result) }
+        )
+        .cancellable(id: "posts")
+    default:
+        return .none
+    }
+}
+
+let appReducer = ReducerUtilities.combine(usersReducer, postsReducer)
 ```
+
+The effects of all reducers run, concurrently; none is dropped in favor of another. Each keeps its own cancellation id, `cancelInFlight` flag and cancellation request: on `.refresh` both loads start, and `.cancelUsers` stops only the users load. If two reducers use the same id for the same action, their effects still both run, and cancelling that id stops both. See the [cancellation rules](effect.md#cancellation-rules).
+
+Reducers for different child states and actions, such as a `Reducer<CounterState, CounterAction>` and a `Reducer<UserState, UserAction>`, can't be passed to `combine` directly. `Effect` has no public way to convert its actions to another type, so write the reducers you combine against the parent's `State` and `Action`.
 
 ### Action Filtering
 ```swift
@@ -167,10 +211,16 @@ func counterReducer(
 case .loadData:
     state.isLoading = true
     state.error = nil
-    return .task {
-        let data = try await dependencies.dataService.loadData()
-        return .dataLoaded(data)
-    }
+    return .task(
+        operation: { () async -> AppAction in
+            do {
+                return .dataLoaded(try await dependencies.dataService.loadData())
+            } catch {
+                return .loadFailed(error)
+            }
+        },
+        transform: { action in action }
+    )
 
 case .dataLoaded(let data):
     state.data = data
@@ -193,10 +243,18 @@ case .nameChanged(let name):
 case .submit:
     guard state.isValid else { return .none }
     state.isSubmitting = true
-    return .task {
-        try await dependencies.userService.createUser(state.name)
-        return .submitSucceeded
-    }
+    let name = state.name  // An effect can't capture the inout state
+    return .task(
+        operation: { () async -> FormAction in
+            do {
+                try await dependencies.userService.createUser(name)
+                return .submitSucceeded
+            } catch {
+                return .submitFailed(error.localizedDescription)
+            }
+        },
+        transform: { action in action }
+    )
 ```
 
 ## Next Steps

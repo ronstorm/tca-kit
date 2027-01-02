@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- `TestStoreFailure`, and the `onFailure` parameter of `TestStore.init` (default `nil`), which is called with a `TestStoreFailure` for each failed `send` or `receive` assertion
+- The `timeout` parameter of `TestStore.receive`, in seconds (default `2`)
+- The `fileID`, `filePath`, `line` and `column` parameters of `TestStore.send` and `TestStore.receive`, which default to the call site
+
+### Changed
+- **Existing tests can start to fail:** `TestStore.send` and `TestStore.receive` fail for every state change the test doesn't assert, even when the closure asserts other changes. An empty closure asserts that nothing changed. States are compared with `==` when they are `Equatable`, and otherwise by their `String(describing:)` text
+- **Existing tests can start to fail:** `TestStore.receive` waits for an action that an effect really sends, instead of sending the expected action itself. It fails if a different action arrives, or if none arrives within `timeout`. Actions from effects are held, and don't change the state until `receive` takes them. Actions of effects that run at the same time can be received in any order; those of one effect, and those of `Effect.send` and `Effect.sequence`, must be received in the order they are sent
+
+### Fixed
+- `Store` sends every action of an `Effect.sequence`, in order
+- `ReducerUtilities.combine` runs the effects of all reducers. Effects that share a cancellation id are tracked together, so cancelling the id stops all of them
+- The actions of `Effect.send` and `Effect.sequence` reach the reducer in the order their effects were started
+- Publisher effects without a cancellation id, sent back to back, both deliver their action when each publisher sends its value while being subscribed to, as `Just` does
+- `stateChangesPublisher` sends every later state change, respects subscriber demand and doesn't keep the store alive
+- The state observation set up by `Store.scope` no longer keeps the parent store alive. The scoped store itself still does
+- A failed `TestStore` assertion is reported through `onFailure` instead of ending the process. Without an `onFailure` handler, it still stops the process with `fatalError`
+- `TestStore` applies each action it receives exactly once
+
 ## [1.0.0] - 2025-09-12
 
 ### Added
@@ -109,13 +130,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 📱 Cross-platform support
 - ⚡ Modern Swift with Concurrency support
 - 🔧 Extensible architecture
-
----
-
-## [Unreleased]
-
-### Added
-- Future features and improvements will be documented here
 
 ---
 

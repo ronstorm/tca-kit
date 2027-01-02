@@ -24,31 +24,37 @@ public typealias Reducer<State, Action> = (inout State, Action, Dependencies) ->
 public enum ReducerUtilities {
     /// Combines multiple reducers into a single reducer
     ///
-    /// Every reducer runs in order on the same state, but only the effect returned
-    /// by the last reducer is kept. Effects from earlier reducers are discarded.
+    /// Every reducer runs in order on the same state, and every effect they return runs, as if
+    /// each had been returned alone. The effects are started, or cancellation requests applied,
+    /// in the order of the reducers. Started effects run concurrently, so one that never ends
+    /// does not hold up another.
+    /// - Effects with a cancellation id are tracked each under its own id, so cancelling one id
+    ///   stops only that effect. Effects with the same id are tracked together: they do not cancel
+    ///   each other, and cancelling the id stops all of them.
+    /// - Effects without an id from the same combined effect do not cancel each other. Together they
+    ///   take the single id-less slot: the next effect without an id cancels all of them.
+    /// - A `.none` effect is left out. If every reducer returns `.none`, or there are no reducers,
+    ///   the result is `.none`. If exactly one effect is not `.none`, the result is that effect.
     ///
     /// ```swift
     /// let reducer = ReducerUtilities.combine(first, second)
-    /// // Both mutate state; only second's effect is returned.
+    /// // Both mutate state; both effects run. If first returns .send(.a) and second returns .none,
+    /// // the store sends .a.
     /// ```
     ///
     /// - Parameter reducers: The reducers to combine
-    /// - Returns: A single reducer that runs all provided reducers in sequence,
-    ///   returning only the last reducer's effect
+    /// - Returns: A single reducer that runs all provided reducers in sequence and combines their effects
     public static func combine<State, Action>(
         _ reducers: Reducer<State, Action>...
     ) -> Reducer<State, Action> {
         return { state, action, dependencies in
-            var combinedEffect: Effect<Action> = .none
+            var effects: [Effect<Action>] = []
 
             for reducer in reducers {
-                let effect = reducer(&state, action, dependencies)
-                // For now, we'll just return the last effect
-                // In a more complete implementation, we'd combine effects properly
-                combinedEffect = effect
+                effects.append(reducer(&state, action, dependencies))
             }
 
-            return combinedEffect
+            return Effect.combined(effects)
         }
     }
 

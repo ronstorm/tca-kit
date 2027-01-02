@@ -5,8 +5,8 @@ import Foundation
 import Testing
 @testable import TCAKit
 
-/// `receive` sends the expected action itself, so the effect it stands for must not deliver
-/// the same action again.
+/// TestStore holds each action that an effect sends until `receive` takes it, and applies it then.
+/// So each action is applied exactly once, and the effect does not apply it a second time.
 @Suite struct TestStoreReceiveTests {
     struct ItemsState: Equatable {
         var items = 0
@@ -53,7 +53,7 @@ import Testing
     }
 
     @Test @MainActor func actionsOfSeveralRunningEffectsAreAppliedOnce() async {
-        // Neither effect has finished when the first action is received.
+        // Both effects are still running when the first `receive` is called.
         let store = TestStore<[String], StoreEffectDeliveryTests.TapAction>(
             initialState: [],
             reducer: { state, action, _ in
@@ -80,7 +80,7 @@ import Testing
         _ = await store.receive(.delivered("first")) { $0 = ["first"] }
         _ = await store.receive(.delivered("second")) { $0 = ["first", "second"] }
         try? await Task.sleep(nanoseconds: 150_000_000)
-        _ = await store.send(.delivered("end")) { _ in } // reads the state as it is
+        _ = await store.send(.delivered("end")) { $0 = ["first", "second", "end"] }
         #expect(store.state == ["first", "second", "end"])
     }
 

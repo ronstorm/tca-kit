@@ -36,15 +36,20 @@ import Combine
 /// ## Store to Publisher Bridge
 ///
 /// ```swift
-/// // Convert store state to a Combine publisher
-/// let statePublisher = store.statePublisher
+/// // Receive the current state, then every later change. Equal states are sent too,
+/// // so removeDuplicates() keeps only the changes that alter the count.
+/// store.stateChangesPublisher
 ///     .map { $0.count }
-///     .eraseToAnyPublisher()
-///
-/// // Subscribe to state changes
-/// statePublisher
+///     .removeDuplicates()
 ///     .sink { count in
-///         print("Count changed to: \(count)")
+///         print("Count is now: \(count)")
+///     }
+///     .store(in: &cancellables)
+///
+/// // Read the current state once, then finish
+/// store.statePublisher
+///     .sink { state in
+///         print("Current count: \(state.count)")
 ///     }
 ///     .store(in: &cancellables)
 /// ```
@@ -52,7 +57,15 @@ import Combine
 public extension Publisher where Failure == Never {
     /// Converts a Combine publisher to a TCAKit effect
     ///
-    /// - Returns: A TCAKit effect that will send the publisher's output as an action
+    /// The effect sends only the publisher's first value as an action; later values are ignored.
+    /// If the publisher finishes before sending a value, the effect sends no action.
+    /// If the effect's task is cancelled, the subscription is cancelled. The effect then ends at once
+    /// with no action if it is waiting for a value. A value sent while the subscription is being set up
+    /// is still returned, even if the task was cancelled before or during that subscription.
+    /// An effect cancelled by its id (`cancellable(id:)` with `Effect.cancel(id:)`) sends nothing,
+    /// because the store drops its action, even if a value has arrived.
+    ///
+    /// - Returns: A TCAKit effect that sends the publisher's first value as an action
     func eraseToEffect() -> Effect<Output> {
         let publisher = self
         return Effect { await firstValue(of: publisher) }
@@ -60,11 +73,19 @@ public extension Publisher where Failure == Never {
 }
 
 /// Resumes its continuation at most once, whichever event arrives first.
+///
+/// A cancellation that arrives before the subscription is set up only waits: the subscription
+/// still runs, so a value it sends is kept. The effect then ends with nil once the subscription
+/// is set up, unless a value has arrived.
 private final class SingleResume<Value>: @unchecked Sendable {
     private let lock = NSLock()
     private var continuation: CheckedContinuation<Value?, Never>?
     private var cancellable: AnyCancellable?
     private var isDone = false
+    /// Set once the subscription is set up and the effect is waiting for a value.
+    private var isWaiting = false
+    /// A cancellation that arrived before `isWaiting` was set.
+    private var cancelRequested = false
 
     func install(_ continuation: CheckedContinuation<Value?, Never>) {
         lock.lock()
@@ -82,8 +103,27 @@ private final class SingleResume<Value>: @unchecked Sendable {
         if isDone {
             lock.unlock()
             newValue.cancel()
+            return
+        }
+        cancellable = newValue
+        isWaiting = true
+        let endNow = cancelRequested
+        lock.unlock()
+        if endNow {
+            finish(with: nil)
+        }
+    }
+
+    /// Handles cancellation of the task: ends the wait now, or once the subscription is set up.
+    func cancel() {
+        lock.lock()
+        if isDone {
+            lock.unlock()
+        } else if isWaiting {
+            lock.unlock()
+            finish(with: nil)
         } else {
-            cancellable = newValue
+            cancelRequested = true
             lock.unlock()
         }
     }
@@ -105,7 +145,9 @@ private final class SingleResume<Value>: @unchecked Sendable {
     }
 }
 
-/// Returns the first value of a publisher, or nil if it finishes, fails or is cancelled first.
+/// Returns the first value of a publisher, or nil if it finishes, fails or is cancelled while waiting.
+/// A value sent during the subscription is returned even if the task was cancelled before or during it.
+/// Dropping the action of an effect cancelled by its id is left to the store.
 @available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, *)
 private func firstValue<P: Publisher>(of publisher: P) async -> P.Output? {
     let box = SingleResume<P.Output>()
@@ -119,7 +161,7 @@ private func firstValue<P: Publisher>(of publisher: P) async -> P.Output? {
             box.setCancellable(cancellable)
         }
     } onCancel: {
-        box.finish(with: nil)
+        box.cancel()
     }
 }
 
@@ -128,7 +170,16 @@ private func firstValue<P: Publisher>(of publisher: P) async -> P.Output? {
 public extension Publisher where Failure: Error {
     /// Converts a Combine publisher that can fail to a TCAKit effect
     ///
-    /// - Returns: A TCAKit effect that will send the publisher's output as an action or handle errors
+    /// The effect sends only the publisher's first value as an action; later values are ignored.
+    /// If the publisher fails or finishes before sending a value, the error is discarded and the
+    /// effect sends no action.
+    /// If the effect's task is cancelled, the subscription is cancelled. The effect then ends at once
+    /// with no action if it is waiting for a value. A value sent while the subscription is being set up
+    /// is still returned, even if the task was cancelled before or during that subscription.
+    /// An effect cancelled by its id (`cancellable(id:)` with `Effect.cancel(id:)`) sends nothing,
+    /// because the store drops its action, even if a value has arrived.
+    ///
+    /// - Returns: A TCAKit effect that sends the publisher's first value as an action
     func eraseToEffect() -> Effect<Output> {
         let publisher = self
         return Effect { await firstValue(of: publisher) }
@@ -140,19 +191,45 @@ public extension Publisher where Failure: Error {
 /// Extension to convert TCAKit stores to Combine publishers
 @available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, *)
 public extension Store {
-    /// Creates a Combine publisher that emits the current state
+    /// Creates a Combine publisher that emits the current state once, then finishes
     ///
-    /// - Returns: A publisher that emits the store's current state
+    /// The state is read on the main actor shortly after the subscriber requests the value, not at the
+    /// moment of subscription, so an action sent in between is included. To keep receiving changes, use
+    /// `stateChangesPublisher`.
+    ///
+    /// - Returns: A publisher that emits the store's current state once, then finishes
     var statePublisher: AnyPublisher<State, Never> {
         return StatePublisher(store: self)
             .eraseToAnyPublisher()
     }
 
-    /// Creates a Combine publisher that emits state changes
+    /// Creates a Combine publisher that emits the current state, then every later state change
     ///
-    /// - Returns: A publisher that emits state changes
+    /// The first value is the state at the time of subscription. Each later change is then sent once, in
+    /// order, after the store holds the new state. So the first value of a subscription made inside a
+    /// state change (for example in a `$state` sink) is the state before that change, and the change
+    /// follows. A subscriber may send actions from its closures, and no change is lost.
+    ///
+    /// Changes beyond the subscriber's demand are buffered, in order, and sent as more is requested. The
+    /// buffer is not limited, so a subscriber that never requests keeps every change until it cancels.
+    ///
+    /// Every action sends a value, even one that leaves the state equal to what it was, because State
+    /// need not be `Equatable` and the publisher cannot tell. A scoped store also sends a value each time
+    /// it copies its parent's state. Use `removeDuplicates()` where a subscriber needs only actual changes.
+    ///
+    /// Once the store is deallocated, the subscriber gets the buffered values it still has demand for, in
+    /// order, and then `.finished`. When its demand runs out first, it gets `.finished` at once and the
+    /// buffered values it did not request are dropped. Subscribing after the store is gone sends only `.finished`.
+    /// Neither the publisher nor a subscription keeps the store alive. After the subscription is
+    /// cancelled, nothing more is sent.
+    ///
+    /// Values are delivered on the main thread. Subscribing, requesting and cancelling may happen on any
+    /// thread. A subscription made on another thread still gets the state at the moment it subscribed,
+    /// even if the main actor sends actions right after.
+    ///
+    /// - Returns: A publisher that emits the store's current state, then each later state change
     var stateChangesPublisher: AnyPublisher<State, Never> {
-        return StateChangesPublisher(store: self)
+        return StateChangesPublisher(feed: stateFeed)
             .eraseToAnyPublisher()
     }
 }
@@ -173,24 +250,6 @@ private struct StatePublisher<State, Action>: Publisher {
 
     func receive<S>(subscriber: S) where S: Subscriber, Failure == S.Failure, Output == S.Input {
         let subscription = StateSubscription(store: store, subscriber: subscriber)
-        subscriber.receive(subscription: subscription)
-    }
-}
-
-/// A Combine publisher that emits state changes of a TCAKit store
-@available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, *)
-private struct StateChangesPublisher<State, Action>: Publisher {
-    typealias Output = State
-    typealias Failure = Never
-
-    private let store: Store<State, Action>
-
-    init(store: Store<State, Action>) {
-        self.store = store
-    }
-
-    func receive<S>(subscriber: S) where S: Subscriber, Failure == S.Failure, Output == S.Input {
-        let subscription = StateChangesSubscription(store: store, subscriber: subscriber)
         subscriber.receive(subscription: subscription)
     }
 }
@@ -225,40 +284,6 @@ where S.Input == State, S.Failure == Never {
     }
 }
 
-/// A Combine subscription that provides state changes of a TCAKit store
-@available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, *)
-private final class StateChangesSubscription<State, Action, S: Subscriber>: Subscription
-where S.Input == State, S.Failure == Never {
-    private let store: Store<State, Action>
-    private let subscriber: S
-    private var isCancelled = false
-    private var task: Task<Void, Never>?
-
-    init(store: Store<State, Action>, subscriber: S) {
-        self.store = store
-        self.subscriber = subscriber
-    }
-
-    func request(_ demand: Subscribers.Demand) {
-        guard !isCancelled, demand > 0 else { return }
-
-        task = Task { @MainActor in
-            // Send initial state
-            let initialState = await store.state
-            _ = subscriber.receive(initialState)
-
-            // In a real implementation, we would observe state changes
-            // For now, we'll just send the initial state and complete
-            subscriber.receive(completion: .finished)
-        }
-    }
-
-    func cancel() {
-        isCancelled = true
-        task?.cancel()
-    }
-}
-
 // MARK: - Utility Extensions
 
 /// Extension to create effects from async operations
@@ -266,8 +291,16 @@ where S.Input == State, S.Failure == Never {
 public extension Effect {
     /// Creates an effect from a Combine publisher
     ///
+    /// The effect sends only the publisher's first value as an action; later values are ignored.
+    /// If the publisher finishes before sending a value, the effect sends no action.
+    /// If the effect's task is cancelled, the subscription is cancelled. The effect then ends at once
+    /// with no action if it is waiting for a value. A value sent while the subscription is being set up
+    /// is still returned, even if the task was cancelled before or during that subscription.
+    /// An effect cancelled by its id (`cancellable(id:)` with `Effect.cancel(id:)`) sends nothing,
+    /// because the store drops its action, even if a value has arrived.
+    ///
     /// - Parameter publisher: The Combine publisher to convert
-    /// - Returns: A TCAKit effect
+    /// - Returns: A TCAKit effect that sends the publisher's first value as an action
     static func fromPublisher<PublisherType: Publisher>(
         _ publisher: PublisherType
     ) -> Effect<PublisherType.Output> where PublisherType.Failure == Never {
@@ -276,8 +309,17 @@ public extension Effect {
 
     /// Creates an effect from a Combine publisher that can fail
     ///
+    /// The effect sends only the publisher's first value as an action; later values are ignored.
+    /// If the publisher fails or finishes before sending a value, the error is discarded and the
+    /// effect sends no action.
+    /// If the effect's task is cancelled, the subscription is cancelled. The effect then ends at once
+    /// with no action if it is waiting for a value. A value sent while the subscription is being set up
+    /// is still returned, even if the task was cancelled before or during that subscription.
+    /// An effect cancelled by its id (`cancellable(id:)` with `Effect.cancel(id:)`) sends nothing,
+    /// because the store drops its action, even if a value has arrived.
+    ///
     /// - Parameter publisher: The Combine publisher to convert
-    /// - Returns: A TCAKit effect
+    /// - Returns: A TCAKit effect that sends the publisher's first value as an action
     static func fromPublisher<PublisherType: Publisher>(
         _ publisher: PublisherType
     ) -> Effect<PublisherType.Output> where PublisherType.Failure: Error {
